@@ -1,0 +1,12 @@
+# 与 server 使用同一个程序或镜像；本模式不启动 HTTP 服务，也不连接平台数据库。
+mode: proxy
+
+proxy:
+  server_url: http://localhost:8088
+  id: proxy-01
+  # 必须与 server 为 proxy-01 配置的 token 一致。
+  token: "replace-with-your-shared-token"
+  concurrency: 4
+  # 目录需持久化，用于在断线、重启后重传待确认结果和图片。
+  state_dir: data/proxy
+  max_cache_mb: 128

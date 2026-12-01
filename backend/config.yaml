@@ -1,10 +1,19 @@
+# server 仅负责管理、调度和存储，所有 RSS 与条目图片采集均由 proxy 执行。
+mode: server
+
+# 代理端与 server 使用相同身份和明文 token。
+openapi:
+  proxies:
+    - id: proxy-01
+      token: "replace-with-your-shared-token"
+
 database:
   driver: sqlite
   dsn: data/rss.db
 
 server:
   host: 0.0.0.0
-  port: 8080
+  port: 8088
 
 rss:
   fetch_interval_minutes: 15

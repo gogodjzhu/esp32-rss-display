@@ -136,6 +136,7 @@ function Shell({ mode, onModeChange }: ShellProps) {
               children: (
                 <FeedsPage
                   feeds={status?.feeds ?? []}
+                  proxies={status?.proxies ?? []}
                   loading={loading}
                   onChanged={() => void reload(true)}
                 />

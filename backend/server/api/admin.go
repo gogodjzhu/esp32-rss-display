@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/esp32-rss-display/backend/internal/protocol"
 	"github.com/esp32-rss-display/backend/server/config"
 	"github.com/esp32-rss-display/backend/server/database"
 	"github.com/esp32-rss-display/backend/server/models"
-	"github.com/mmcdole/gofeed"
 	"gorm.io/gorm"
 )
 
@@ -37,6 +37,8 @@ type AdminStatus struct {
 	Database     DBStats      `json:"database"`
 	Ratings      RatingStats  `json:"ratings"`
 	ItemsByDay   []DailyCount `json:"items_by_day"`
+	// Proxies 为采集代理在线列表；没有代理时为空数组。
+	Proxies []protocol.ProxyStatus `json:"proxies"`
 }
 
 type FeedStatus struct {
@@ -57,6 +59,15 @@ type FeedStatus struct {
 	LastError     string     `json:"last_error,omitempty"`
 	// LastNewItemAt 为最近一次抓到新条目的入库时间。
 	LastNewItemAt *time.Time `json:"last_new_item_at"`
+	// FetchState 为采集任务状态（waiting_proxy/queued/collecting/failed/completed/disabled），
+	// 来自采集器快照；无代理时启用源显示 waiting_proxy，禁用源显示 disabled。
+	FetchState string `json:"fetch_state"`
+	// LastProxyID 为最近执行该源任务的代理标识。
+	LastProxyID string `json:"last_proxy_id"`
+	// NextFetchAt 为下一次计划采集时间，尚未排期时为 nil。
+	NextFetchAt *time.Time `json:"next_fetch_at"`
+	// ImageFailures 为该源最近一轮图片采集失败数量。
+	ImageFailures int `json:"image_failures"`
 }
 
 type ItemStats struct {
@@ -117,6 +128,20 @@ func AdminStatusHandler(w http.ResponseWriter, r *http.Request) {
 		MaxAgeH:      int(config.MaxAge().Hours()),
 		FetchMinutes: fetchIntervalMinutes(),
 		Feeds:        make([]FeedStatus, 0, len(feeds)),
+		Proxies:      []protocol.ProxyStatus{},
+	}
+
+	// 采集器快照只取一次：代理列表直接展示，任务状态按 feed_id 映射到各源。
+	// 无采集器时保持空代理列表，启用源在下面回退为 waiting_proxy。
+	feedStates := map[uint]protocol.FeedTaskStatus{}
+	if c := activeCollector(); c != nil {
+		snap := c.Snapshot()
+		if snap.Proxies != nil {
+			status.Proxies = snap.Proxies
+		}
+		for _, state := range snap.Feeds {
+			feedStates[state.FeedID] = state
+		}
 	}
 
 	// 先把各维度的分组统计一次性取出来，避免每个源都发一轮查询。
@@ -131,6 +156,21 @@ func AdminStatusHandler(w http.ResponseWriter, r *http.Request) {
 			LastSuccessAt: f.LastSuccessAt,
 			LastErrorAt:   f.LastErrorAt,
 			LastError:     f.LastError,
+			// 节点、排期与图片失败数保存在模型里，任务瞬时状态来自采集器快照。
+			LastProxyID:   f.LastProxyID,
+			NextFetchAt:   f.NextFetchAt,
+			ImageFailures: f.ImageFailures,
+		}
+		switch {
+		case !f.Enabled:
+			fs.FetchState = "disabled"
+		case feedStates[f.ID].State != "":
+			fs.FetchState = feedStates[f.ID].State
+			if feedStates[f.ID].ProxyID != "" {
+				fs.LastProxyID = feedStates[f.ID].ProxyID
+			}
+		default:
+			fs.FetchState = "waiting_proxy"
 		}
 		status.Feeds = append(status.Feeds, fs)
 	}
@@ -487,96 +527,25 @@ func AdminFeedItems(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
-// 新增订阅源前的预览与校验
+// 新增订阅源前的预览与校验（全部经由采集代理执行，服务器不访问上游）
 // ---------------------------------------------------------------------------
 
-// previewHTTPTimeout 是抓取订阅源做预览的超时时间：
-// 新增源是同步操作，不能让一个慢源卡死管理页。
-const (
-	previewHTTPTimeout = 10 * time.Second
-	previewMaxItems    = 10
-	previewMaxDesc     = 500
-)
+// 预览响应沿用旧 JSON 字段名，直接复用协议包结构，管理页无需感知采集架构。
+type previewItem = protocol.PreviewItem
+type feedPreview = protocol.Preview
 
-type previewItem struct {
-	Title       string     `json:"title"`
-	URL         string     `json:"url"`
-	PublishedAt *time.Time `json:"published_at"`
+// previewFeed 校验采集器是否就绪并转发预览请求。
+// 未注入采集器时返回 503，避免把“无代理”误报成订阅源格式错误。
+func previewFeed(ctx context.Context, rawURL string) (*protocol.Preview, error) {
+	c := activeCollector()
+	if c == nil {
+		return nil, collectorUnavailable()
+	}
+	return c.Preview(ctx, rawURL)
 }
 
-type feedPreview struct {
-	URL         string        `json:"url"`
-	Title       string        `json:"title"`
-	Description string        `json:"description"`
-	Items       []previewItem `json:"items"`
-	ItemCount   int           `json:"item_count"`
-}
-
-// fetchFeedPreview 抓取并解析订阅源，返回源标题、描述与若干样例条目。
-// 解析失败即认为该 URL 不是可用的 RSS/Atom 订阅源。
-func fetchFeedPreview(rawURL string) (*feedPreview, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), previewHTTPTimeout)
-	defer cancel()
-
-	parser := gofeed.NewParser()
-	parser.Client = &http.Client{Timeout: previewHTTPTimeout}
-	parsed, err := parser.ParseURLWithContext(rawURL, ctx)
-	if err != nil {
-		return nil, err
-	}
-	if parsed == nil {
-		return nil, errors.New("订阅源内容为空")
-	}
-
-	preview := &feedPreview{
-		URL:         rawURL,
-		Title:       strings.TrimSpace(parsed.Title),
-		Description: truncateRunes(strings.TrimSpace(parsed.Description), previewMaxDesc),
-		ItemCount:   len(parsed.Items),
-		Items:       make([]previewItem, 0, previewMaxItems),
-	}
-	if preview.Title == "" {
-		preview.Title = fallbackFeedTitle(rawURL)
-	}
-	for _, item := range parsed.Items {
-		if len(preview.Items) >= previewMaxItems {
-			break
-		}
-		title := strings.TrimSpace(item.Title)
-		if title == "" {
-			title = strings.TrimSpace(item.Link)
-		}
-		preview.Items = append(preview.Items, previewItem{
-			Title:       truncateRunes(title, 200),
-			URL:         item.Link,
-			PublishedAt: item.PublishedParsed,
-		})
-	}
-	return preview, nil
-}
-
-// fallbackFeedTitle 在源没有标题时用主机名兜底，避免预览里出现空白。
-func fallbackFeedTitle(rawURL string) string {
-	if idx := strings.Index(rawURL, "://"); idx != -1 {
-		rest := rawURL[idx+3:]
-		if end := strings.IndexAny(rest, "/?#"); end != -1 {
-			return rest[:end]
-		}
-		return rest
-	}
-	return rawURL
-}
-
-func truncateRunes(s string, n int) string {
-	runes := []rune(s)
-	if len(runes) <= n {
-		return s
-	}
-	return string(runes[:n]) + "…"
-}
-
-// AdminPreviewFeed 在新增订阅源前做一次真实抓取，返回解析结果。
-// URL 已存在时返回 409，与创建接口保持一致。
+// AdminPreviewFeed 通过采集代理预览一个待新增的订阅源。
+// URL 已存在时返回 409；代理未就绪返回 503，超时等错误由代理给出状态码。
 func AdminPreviewFeed(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	if err != nil {
@@ -608,19 +577,27 @@ func AdminPreviewFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	preview, err := fetchFeedPreview(raw)
+	preview, err := previewFeed(r.Context(), raw)
 	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "无法解析为有效的订阅源: "+err.Error())
+		writeCollectorError(w, err)
+		return
+	}
+	if preview == nil {
+		writeError(w, http.StatusInternalServerError, "采集代理返回了空预览")
 		return
 	}
 	writeJSON(w, http.StatusOK, preview)
 }
 
-// validateFeedSource 在创建订阅源时同步抓取一次，确认 URL 确实是可用的订阅源。
-// 返回的错误会原样展示给管理页。
-func validateFeedSource(rawURL string) error {
-	if _, err := fetchFeedPreview(rawURL); err != nil {
-		return errors.New("无法解析为有效的订阅源: " + err.Error())
+// validateFeedSource 在创建启用源时同步预览一次，确认 URL 确实是可用的订阅源。
+// 返回的错误保留 protocol.Error 状态码，由调用方原样映射到 HTTP 响应。
+func validateFeedSource(ctx context.Context, rawURL string) error {
+	preview, err := previewFeed(ctx, rawURL)
+	if err != nil {
+		return err
+	}
+	if preview == nil {
+		return errors.New("采集代理返回了空预览")
 	}
 	return nil
 }

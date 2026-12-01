@@ -1,7 +1,11 @@
 package models
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 type Device struct {
@@ -21,6 +25,14 @@ type Feed struct {
 	URL       string    `gorm:"column:url" json:"url"`
 	Enabled   bool      `gorm:"column:enabled" json:"enabled"`
 	CreatedAt time.Time `gorm:"column:created_at" json:"created_at"`
+	// 采集版本隔离 URL 修改、启停与旧任务；调度信息由服务器维护。
+	Version       uint64     `gorm:"not null;default:1" json:"version"`
+	ETag          string     `gorm:"column:etag" json:"-"`
+	LastModified  string     `json:"-"`
+	NextFetchAt   *time.Time `json:"next_fetch_at"`
+	LastProxyID   string     `gorm:"size:64" json:"last_proxy_id"`
+	ImageFailures int        `json:"image_failures"`
+	FetchFailures int        `json:"-"`
 	// CoverImagePath 为管理页上传的自定义封面（相对 imageDir 的路径）。
 	// 为空时后端按订阅源名称动态生成封面，作为条目无图时的兜底。
 	CoverImagePath string `gorm:"column:cover_image_path" json:"cover_image_path"`
@@ -36,10 +48,12 @@ func (Feed) TableName() string {
 }
 
 type Item struct {
-	ID          uint       `gorm:"primaryKey" json:"id"`
-	FeedID      uint       `gorm:"column:feed_id" json:"feed_id"`
-	Title       string     `gorm:"column:title" json:"title"`
-	URL         string     `gorm:"column:url" json:"url"`
+	ID     uint   `gorm:"primaryKey" json:"id"`
+	FeedID uint   `gorm:"column:feed_id" json:"feed_id"`
+	Title  string `gorm:"column:title" json:"title"`
+	URL    string `gorm:"column:url" json:"url"`
+	// URLHash 避免 MySQL 长 URL 索引长度限制，仍按完整原始 URL 精确去重。
+	URLHash     string     `gorm:"column:url_hash;size:64" json:"-"`
 	ImagePath   string     `gorm:"column:image_path" json:"image_path"`
 	PublishedAt *time.Time `gorm:"column:published_at" json:"published_at"`
 	CreatedAt   time.Time  `gorm:"column:created_at" json:"created_at"`
@@ -48,6 +62,34 @@ type Item struct {
 func (Item) TableName() string {
 	return "items"
 }
+
+func (i *Item) BeforeCreate(_ *gorm.DB) error {
+	sum := sha256.Sum256([]byte(i.URL))
+	i.URLHash = hex.EncodeToString(sum[:])
+	return nil
+}
+
+// FetchJob 保存任务及确认结果；单服务器调度，多代理并行执行。
+type FetchJob struct {
+	ID          string `gorm:"primaryKey;size:64"`
+	Kind        string `gorm:"size:16"`
+	FeedID      uint   `gorm:"index"`
+	FeedVersion uint64
+	URL         string
+	State       string `gorm:"size:16;index"`
+	ProxyID     string `gorm:"size:64"`
+	Lease       string `gorm:"size:64"`
+	Deadline    *time.Time
+	HeartbeatAt *time.Time
+	CreatedAt   time.Time
+	CompletedAt *time.Time `gorm:"index"`
+	Payload     string     `gorm:"type:longtext"`
+	ResultID    string     `gorm:"size:64"`
+	ResultHash  string     `gorm:"size:64"`
+	Result      string     `gorm:"type:longtext"`
+}
+
+func (FetchJob) TableName() string { return "fetch_jobs" }
 
 type ItemRating struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`

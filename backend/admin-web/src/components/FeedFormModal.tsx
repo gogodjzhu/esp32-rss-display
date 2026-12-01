@@ -18,11 +18,21 @@ import {
 } from 'antd';
 import type { UploadFile } from 'antd';
 import { InboxOutlined, LinkOutlined } from '@ant-design/icons';
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import { checkFeedURL, fromNow } from '../format';
 import type { FeedPreview, FeedStatus } from '../types';
 
 const { Text } = Typography;
+
+/** 把接口错误转成准确文案：区分“采集代理未就绪”和“代理拉取超时”。 */
+function friendlyApiError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 503) return '采集代理未就绪，暂时无法校验订阅源，请稍后重试。';
+    if (err.status === 504) return '采集代理拉取订阅源超时，请检查 URL 或稍后重试。';
+    return err.message;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
 
 interface Props {
   open: boolean;
@@ -50,6 +60,7 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
   const [previewError, setPreviewError] = useState('');
   const [previewing, setPreviewing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -94,7 +105,7 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
       }
     } catch (err) {
       setPreview(null);
-      setPreviewError(err instanceof Error ? err.message : String(err));
+      setPreviewError(friendlyApiError(err));
     } finally {
       setPreviewing(false);
     }
@@ -130,12 +141,43 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
         }
       }
 
-      message.success(feed ? '已保存' : '已新增，下一轮抓取生效');
+      message.success(feed ? '已保存' : '已新增，等待采集代理调度');
       onSaved();
     } catch (err) {
-      message.error(err instanceof Error ? err.message : String(err));
+      message.error(friendlyApiError(err));
     } finally {
       setSaving(false);
+    }
+  }
+
+  // 暂存为停用：只校验名称/URL，登记后可在代理就绪时启用并开始采集。
+  async function handleSaveDraft() {
+    try {
+      await form.validateFields(['name', 'url']);
+    } catch {
+      return;
+    }
+    const name = String(form.getFieldValue('name') ?? '').trim();
+    const rawURL = String(form.getFieldValue('url') ?? '').trim();
+    setSavingDraft(true);
+    try {
+      const saved = await api.createFeed({ name, url: rawURL, enabled: false });
+      const file = form.getFieldValue('cover')?.[0]?.originFileObj;
+      if (file) {
+        try {
+          await api.uploadCover(saved.id, file);
+        } catch (err) {
+          message.warning(`订阅源已暂存，但封面上传失败：${friendlyApiError(err)}`);
+          onSaved();
+          return;
+        }
+      }
+      message.success('已暂存为停用，代理就绪后可在列表中启用');
+      onSaved();
+    } catch (err) {
+      message.error(friendlyApiError(err));
+    } finally {
+      setSavingDraft(false);
     }
   }
 
@@ -150,14 +192,21 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
         <Button key="cancel" onClick={onCancel}>
           取消
         </Button>,
-        <Button key="preview" icon={<LinkOutlined />} loading={previewing} onClick={handlePreview}>
+        <Button key="preview" icon={<LinkOutlined />} loading={previewing} disabled={saving || savingDraft} onClick={handlePreview}>
           校验并预览
         </Button>,
+        ...(isNew
+          ? [
+              <Button key="draft" loading={savingDraft} disabled={saving || previewing} onClick={handleSaveDraft}>
+                暂存为停用
+              </Button>,
+            ]
+          : []),
         <Button
           key="save"
           type="primary"
           loading={saving}
-          disabled={!canSubmit}
+          disabled={!canSubmit || savingDraft || previewing}
           onClick={handleSubmit}
         >
           保存
@@ -276,6 +325,7 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
             type="info"
             showIcon
             message="先点「校验并预览」，确认能解析出条目后再保存"
+            description="采集代理暂时不可用（503/504）时，可先「暂存为停用」登记，稍后再校验启用。"
           />
         )}
       </Form>

@@ -24,11 +24,12 @@ import {
   PlusOutlined,
   ReloadOutlined,
   StopOutlined,
+  SyncOutlined,
   UndoOutlined,
 } from '@ant-design/icons';
 import { api } from '../api';
 import { coverURL, fromNow, formatTime, hostOf, isLater } from '../format';
-import type { FeedStatus } from '../types';
+import type { FeedStatus, ProxyStatus } from '../types';
 import { FeedFormModal } from '../components/FeedFormModal';
 import { FeedItemsDrawer } from '../components/FeedItemsDrawer';
 
@@ -36,11 +37,15 @@ const { Text } = Typography;
 
 interface Props {
   feeds: FeedStatus[];
+  proxies: ProxyStatus[];
   loading: boolean;
   onChanged: () => void;
 }
 
-type Health = { status: 'success' | 'error' | 'default' | 'processing'; text: string };
+type Health = {
+  status: 'success' | 'error' | 'default' | 'processing' | 'warning';
+  text: string;
+};
 
 function healthOf(feed: FeedStatus): Health {
   if (!feed.enabled) return { status: 'default', text: '停用' };
@@ -51,7 +56,73 @@ function healthOf(feed: FeedStatus): Health {
   return { status: 'processing', text: '待抓取' };
 }
 
-export function FeedsPage({ feeds, loading, onChanged }: Props) {
+/** 采集任务状态由后端快照给出；未知状态原样展示，避免新增状态时前端空白。 */
+function fetchStateOf(state: string | undefined): Health {
+  switch ((state ?? '').toLowerCase()) {
+    case 'waiting_proxy':
+      return { status: 'default', text: '等待代理' };
+    case 'queued':
+      return { status: 'warning', text: '排队' };
+    case 'collecting':
+    case 'running':
+      return { status: 'processing', text: '采集中' };
+    case 'failed':
+      return { status: 'error', text: '失败' };
+    case 'completed':
+      return { status: 'success', text: '已完成' };
+    case 'disabled':
+      return { status: 'default', text: '停用' };
+    default:
+      return { status: 'default', text: state || '等待代理' };
+  }
+}
+
+// 采集代理在线列表：普通表格，不引入新的仪表图。
+const proxyColumns: ColumnsType<ProxyStatus> = [
+  {
+    title: '代理 ID',
+    dataIndex: 'id',
+    key: 'id',
+    render: (id: string, proxy) => (
+      <Space size={6}>
+        <Badge status={proxy.online ? 'success' : 'default'} />
+        <Text code>{id}</Text>
+      </Space>
+    ),
+  },
+  {
+    title: '容量',
+    dataIndex: 'capacity',
+    key: 'capacity',
+    width: 100,
+    align: 'right',
+  },
+  {
+    title: '运行任务',
+    key: 'running',
+    width: 120,
+    align: 'right',
+    render: (_, proxy) => (
+      <span>
+        <Text strong>{proxy.running}</Text>
+        <Text type="secondary"> / {proxy.capacity}</Text>
+      </span>
+    ),
+  },
+  {
+    title: '心跳',
+    dataIndex: 'last_seen',
+    key: 'last_seen',
+    width: 150,
+    render: (value: string) => value && !value.startsWith('0001-') ? (
+      <Tooltip title={formatTime(value)}>
+        <Text type="secondary">{fromNow(value)}</Text>
+      </Tooltip>
+    ) : <Text type="secondary">尚未连接</Text>,
+  },
+];
+
+export function FeedsPage({ feeds, proxies, loading, onChanged }: Props) {
   const { message, modal } = App.useApp();
   const screens = Grid.useBreakpoint();
   // 窄屏收窄名称列，让「条目」也能挤进首屏可视区域
@@ -89,6 +160,16 @@ export function FeedsPage({ feeds, loading, onChanged }: Props) {
     try {
       await api.updateFeed(feed.id, { enabled: !feed.enabled });
       message.success(feed.enabled ? '已停用' : '已启用');
+      onChanged();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function refreshFeed(feed: FeedStatus) {
+    try {
+      await api.refreshFeed(feed.id);
+      message.success('已排队刷新，等待采集代理执行');
       onChanged();
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
@@ -160,13 +241,64 @@ export function FeedsPage({ feeds, loading, onChanged }: Props) {
       ),
     },
     {
-      title: '状态',
+      title: '健康',
       key: 'health',
       width: narrow ? 68 : 82,
       render: (_, feed) => {
         const health = healthOf(feed);
         return <Badge status={health.status} text={health.text} />;
       },
+    },
+    {
+      title: '采集状态',
+      key: 'fetch_state',
+      width: 96,
+      render: (_, feed) => {
+        const state = fetchStateOf(feed.fetch_state);
+        return <Badge status={state.status} text={state.text} />;
+      },
+    },
+    {
+      title: '执行节点',
+      key: 'last_proxy',
+      width: 118,
+      responsive: ['lg'],
+      render: (_, feed) =>
+        feed.last_proxy_id ? (
+          <Tooltip title={`最近执行代理：${feed.last_proxy_id}`}>
+            <Text code style={{ fontSize: 12 }}>
+              {feed.last_proxy_id}
+            </Text>
+          </Tooltip>
+        ) : (
+          <Text type="secondary">—</Text>
+        ),
+    },
+    {
+      title: '下次刷新',
+      key: 'next_fetch',
+      width: 104,
+      responsive: ['lg'],
+      render: (_, feed) => (
+        <Tooltip title={formatTime(feed.next_fetch_at)}>
+          <Text type="secondary">{fromNow(feed.next_fetch_at)}</Text>
+        </Tooltip>
+      ),
+    },
+    {
+      title: '图片失败',
+      key: 'image_failures',
+      width: 88,
+      align: 'right',
+      responsive: ['xl'],
+      render: (_, feed) =>
+        feed.image_failures > 0 ? (
+          <Tooltip title={`最近一轮有 ${feed.image_failures} 张图片采集失败`}>
+            <Text type="danger">{feed.image_failures}</Text>
+          </Tooltip>
+        ) : (
+          <Text type="secondary">0</Text>
+        ),
     },
     {
       title: '最近成功',
@@ -245,6 +377,7 @@ export function FeedsPage({ feeds, loading, onChanged }: Props) {
       fixed: 'right',
       render: (_, feed) => {
         const items: MenuProps['items'] = [
+          { key: 'refresh', icon: <SyncOutlined />, label: '立即刷新', disabled: !feed.enabled },
           { key: 'edit', icon: <EditOutlined />, label: '编辑' },
           {
             key: 'toggle',
@@ -270,6 +403,7 @@ export function FeedsPage({ feeds, loading, onChanged }: Props) {
               menu={{
                 items,
                 onClick: ({ key }) => {
+                  if (key === 'refresh') void refreshFeed(feed);
                   if (key === 'edit') openEdit(feed);
                   if (key === 'toggle') void toggle(feed);
                   if (key === 'items') openItems(feed);
@@ -287,9 +421,31 @@ export function FeedsPage({ feeds, loading, onChanged }: Props) {
   ];
 
   const enabledCount = feeds.filter((f) => f.enabled).length;
+  const onlineCount = proxies.filter((p) => p.online).length;
 
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
+      <Card
+        size="small"
+        title="采集代理"
+        extra={
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {onlineCount} 在线 / 共 {proxies.length} 个
+          </Text>
+        }
+      >
+        <Table<ProxyStatus>
+          rowKey="id"
+          size="small"
+          loading={loading}
+          columns={proxyColumns}
+          dataSource={proxies}
+          pagination={false}
+          scroll={{ x: 'max-content' }}
+          locale={{ emptyText: '暂无在线采集代理，启用源会停留在「等待代理」' }}
+        />
+      </Card>
+
       <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
         <Space wrap>
           <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
@@ -326,7 +482,8 @@ export function FeedsPage({ feeds, loading, onChanged }: Props) {
       </Card>
 
       <Text type="secondary" style={{ fontSize: 12 }}>
-        <ReloadOutlined /> 改动在下一轮抓取生效；点击任意一行可查看该源已抓取的条目。
+        <ReloadOutlined /> 采集任务由代理执行；点击任意一行可查看该源已抓取的条目，
+        右上角菜单可「立即刷新」。
       </Text>
 
       <FeedFormModal

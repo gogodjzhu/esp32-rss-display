@@ -1,4 +1,16 @@
+# Backend
+
+同一程序支持 `server` / `proxy` 两种模式。**server 已完全移除 RSS 本地抓取，所有 RSS、文章页面与条目图片均由主动连接的 proxy 获取。** 部署配置、迁移和协议见 [代理采集说明](docs/proxy.md)，HTTP 接口定义见 [openapi.yaml](openapi.yaml)。
+
+```sh
 cd backend && CGO_ENABLED=0 go build -o bin/server ./cmd/server
+# 在配置文件中直接填写两端一致的 token，详见部署说明。
+./bin/server --config config.yaml
+# 在能访问 RSS 的机器上运行，不需要公网入口。
+./bin/server --config config.proxy.yaml
+```
+
+```sh
 
 # 注意：从设备（ESP32）访问必须使用 IP 而非主机名——ESP32 的 getaddrinfo
 # 只查询自身配置的 DNS 服务器（路由器），不读取任何 hosts 文件/本机自解析。
@@ -20,7 +32,7 @@ curl http://localhost:8080/metrics
 # 返回条数（缺省 3），后端按设备轮换窗口。name 可覆盖数据源名称。
 curl -s 'http://localhost:8080/v1/device/dev-demo/next?size=6' | jq .stocks
 
-# 订阅源管理：config.yaml 只做首次种子，日常增删改走接口（下一轮抓取生效）
+# 订阅源管理：config.yaml 只做首次种子，日常增删改走接口并通知调度器
 curl -s http://localhost:8080/v1/feeds
 curl -s -X POST -H 'Content-Type: application/json' \
      -d '{"name":"HN","url":"https://news.ycombinator.com/rss"}' \
@@ -50,18 +62,22 @@ curl -s -X POST -H 'Content-Type: application/json' \
 # - 「概览」默认打开：条目/设备/评分/存储规模、近 14 天新增与评分分布图表、异常源摘要
 # - 「订阅源」表格：状态、最近成功、最近新内容、条目数、展示/NFC/评分、最近错误；
 #   操作收进下拉菜单，点击行打开该源已抓取条目的抽屉
-# - 新增订阅源必须先「校验并预览」，后端同时会在创建时再校验一次
+# - 新增启用源须先「校验并预览」，后端创建时会再经代理校验；无代理时可暂存为停用
 # - 支持亮色/暗色/跟随系统主题，移动端表格横向滚动、抽屉全屏
 # - 前端源码在 backend/admin-web/（Vite + React + Ant Design + Recharts），
 #   构建产物 server/admin/static/ 已入库；改前端后执行：
 #       cd backend/admin-web && npm install && npm run build
 # - 静态资源通过 go:embed 打进二进制，构建与部署不需要额外文件
-# - 应用内不做鉴权：生产环境由 Caddy 对 /admin/* 与 /v1/feeds* 加 basic_auth
-# 订阅源改动在下一轮抓取生效；config.yaml 只做首次种子，不再覆盖已有源的名称与启用状态
+# - 管理接口由 Caddy 对 /admin/* 与 /v1/feeds* 加 basic_auth；/openapi/v1/* 自带代理 Bearer 鉴权
+# 订阅源改动立即通知调度器；config.yaml 只做首次种子，不再覆盖已有源的名称与启用状态
+# - 「订阅源」还展示代理在线列表、采集任务、下次刷新，支持立即刷新与暂存停用源
+curl -s -X POST http://localhost:8080/admin/feeds/1/refresh
+curl -s http://localhost:8080/admin/proxies | jq .
 
 # 轮播与保留策略
 # - next 不再按 id 递增游标取内容，而是按 device_item_views 的曝光记录：
 #   未看过的条目优先（发布时间倒序），全部看过之后取最久未展示的一条。
-# - rss.max_age_hours（默认 72）之外的内容不参与轮播，并由每日清理任务删除；
+# - rss.max_age_hours（默认 72）之外的内容不参与轮播，并由独立维护任务清理；
 #   清理同时回收没有任何条目引用的图片文件。
 # - 图片存相对路径（按内容哈希命名），同一张图只落一份。
+```

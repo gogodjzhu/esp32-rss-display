@@ -95,7 +95,8 @@ func CreateFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	feed := models.Feed{Name: strings.TrimSpace(*req.Name), URL: strings.TrimSpace(*req.URL), Enabled: true}
+	// 新源从版本 1 开始；采集任务凭该版本失效，后续 URL/启用状态变化时自增。
+	feed := models.Feed{Name: strings.TrimSpace(*req.Name), URL: strings.TrimSpace(*req.URL), Enabled: true, Version: 1}
 	if req.Enabled != nil {
 		feed.Enabled = *req.Enabled
 	}
@@ -107,11 +108,11 @@ func CreateFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 先真抓一次再入库：坏源根本进不了库，不用等下一轮抓取才暴露。
+	// 先经采集代理预览一次再入库：坏源根本进不了库，不用等排期才暴露。
 	// 显式创建为停用状态的源跳过校验，保留“先登记、稍后修”的用法。
 	if feed.Enabled {
-		if err := validateFeedSource(feed.URL); err != nil {
-			writeError(w, http.StatusUnprocessableEntity, err.Error())
+		if err := validateFeedSource(r.Context(), feed.URL); err != nil {
+			writeCollectorError(w, err)
 			return
 		}
 	}
@@ -120,6 +121,8 @@ func CreateFeed(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 新源入库后通知调度器立即纳入排期。
+	notifyCollector()
 	writeJSON(w, http.StatusCreated, feed)
 }
 
@@ -147,6 +150,9 @@ func UpdateFeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updates := map[string]any{}
+	// resetTask 标记 URL 或启用状态是否真实变化：只有真实变化才自增版本，
+	// 让仍在执行旧 URL 的任务失效；仅改名不打断采集。
+	resetTask := false
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
 		if name == "" {
@@ -166,25 +172,43 @@ func UpdateFeed(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "该 url 的订阅源已存在")
 			return
 		}
-		updates["url"] = raw
+		if raw != feed.URL {
+			updates["url"] = raw
+			resetTask = true
+		}
 	}
-	if req.Enabled != nil {
+	if req.Enabled != nil && *req.Enabled != feed.Enabled {
 		updates["enabled"] = *req.Enabled
+		resetTask = true
 	}
 	if len(updates) == 0 {
 		writeError(w, http.StatusBadRequest, "没有需要更新的字段")
 		return
+	}
+	if resetTask {
+		// 单条 SQL 内完成版本自增与条件缓存/错误状态清理，
+		// next_fetch_at 置空后会由调度器重新排期。
+		updates["version"] = gorm.Expr("version + 1")
+		updates["next_fetch_at"] = nil
+		updates["etag"] = ""
+		updates["last_modified"] = ""
+		updates["last_error"] = ""
+		updates["last_error_at"] = nil
 	}
 
 	if err := db.Model(&feed).Updates(updates).Error; err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := db.First(&feed, id).Error; err != nil {
+	// 用新变量重新读取：被置空的 *time.Time 字段不会回写旧指针。
+	var updated models.Feed
+	if err := db.First(&updated, id).Error; err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, feed)
+	// 启用、禁用或换 URL 后都通知调度器重新计算任务。
+	notifyCollector()
+	writeJSON(w, http.StatusOK, updated)
 }
 
 // UploadFeedCover 接收 multipart 表单中的 image 字段，归一化为目标尺寸后
@@ -323,6 +347,8 @@ func DeleteFeed(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 源删除后通知调度器撤销待执行任务。
+	notifyCollector()
 	w.WriteHeader(http.StatusNoContent)
 }
 

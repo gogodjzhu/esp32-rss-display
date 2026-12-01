@@ -1,0 +1,181 @@
+openapi: 3.0.3
+info:
+  title: RSS 采集代理 API
+  version: 1.0.0
+  description: 代理主动连接服务器。WebSocket 消息协议见 docs/proxy.md 和 internal/protocol/protocol.go。
+security:
+  - proxyToken: []
+paths:
+  /openapi/v1/feeds:
+    get:
+      summary: 查询已注册订阅源
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: enabled, in: query, schema: {type: boolean}}
+      responses:
+        '200':
+          description: 分页订阅源列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [feeds, total, has_more]
+                properties:
+                  feeds: {type: array, items: {$ref: '#/components/schemas/Feed'}}
+                  total: {type: integer}
+                  has_more: {type: boolean}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /openapi/v1/proxy/ws:
+    get:
+      summary: 建立 WebSocket 连接
+      description: 需 Upgrade，首消息为 version=1/type=hello/proxy_id/capacity。通过 welcome 后接收 task，发送 progress/result，接收 ack。禁止浏览器 Origin。
+      responses:
+        '101': {description: WebSocket 协议已切换}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {description: 不允许浏览器来源}
+        '409': {description: 相同代理身份已经在线}
+  /openapi/v1/assets:
+    post:
+      summary: 上传当前任务处理后的 JPEG
+      parameters:
+        - {name: X-Task-ID, in: header, required: true, schema: {type: string}}
+        - {name: X-Task-Lease, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          image/jpeg:
+            schema: {type: string, format: binary, maxLength: 2097152}
+      responses:
+        '200':
+          description: 图片已暂存，asset 供该任务结果引用
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [asset]
+                properties:
+                  asset: {type: string, pattern: '^[a-f0-9]{64}$'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {description: 任务或执行凭证失效}
+        '413': {description: 图片大小或数量超限}
+  /openapi/v1/results:
+    post:
+      summary: 幂等提交任务结果
+      description: 最大 2 MiB，必须携带分配给当前身份的 task_id 和 lease。结果内容与 id 在重试时保持不变。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Result'}
+      responses:
+        '200':
+          description: 结果已持久化或已确认过
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ack'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409':
+          description: 任务失效或结果非法，terminal=true，可清除缓存
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ack'}
+        '503':
+          description: 暂未持久化，保留结果并重试
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ack'}
+components:
+  securitySchemes:
+    proxyToken: {type: http, scheme: bearer}
+  responses:
+    BadRequest:
+      description: 请求格式或字段非法
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: 缺少或错误的代理 Token
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: {type: string}
+    Feed:
+      type: object
+      required: [id, name, url, enabled, version]
+      properties:
+        id: {type: integer}
+        name: {type: string}
+        url: {type: string, format: uri}
+        enabled: {type: boolean}
+        version: {type: integer}
+        created_at: {type: string, format: date-time}
+        next_fetch_at: {type: string, format: date-time, nullable: true}
+        last_success_at: {type: string, format: date-time, nullable: true}
+        last_error: {type: string}
+    Item:
+      type: object
+      additionalProperties: false
+      required: [title, url]
+      properties:
+        title: {type: string, maxLength: 8192}
+        url: {type: string, format: uri, maxLength: 8192}
+        published_at: {type: string, format: date-time, nullable: true}
+        asset: {type: string, pattern: '^([a-f0-9]{64})?$'}
+    Preview:
+      type: object
+      required: [url, title, description, items, item_count]
+      properties:
+        url: {type: string}
+        title: {type: string}
+        description: {type: string}
+        item_count: {type: integer, minimum: 0}
+        items:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            properties:
+              title: {type: string}
+              url: {type: string}
+              published_at: {type: string, format: date-time, nullable: true}
+    Result:
+      type: object
+      additionalProperties: false
+      required: [id, task_id, lease]
+      properties:
+        id: {type: string, maxLength: 64}
+        task_id: {type: string, maxLength: 64}
+        lease: {type: string, maxLength: 64}
+        error: {type: string, maxLength: 8192}
+        not_modified: {type: boolean}
+        etag: {type: string, maxLength: 2048}
+        last_modified: {type: string, maxLength: 2048}
+        image_failures: {type: integer, minimum: 0, maximum: 200}
+        items: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/Item'}}
+        images:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [item_id, asset]
+            properties:
+              item_id: {type: integer}
+              asset: {type: string, pattern: '^[a-f0-9]{64}$'}
+        preview: {$ref: '#/components/schemas/Preview'}
+    Ack:
+      type: object
+      required: [result_id, task_id, accepted, terminal]
+      properties:
+        result_id: {type: string}
+        task_id: {type: string}
+        accepted: {type: boolean}
+        terminal: {type: boolean}
+        error: {type: string}

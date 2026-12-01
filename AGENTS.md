@@ -56,6 +56,8 @@ go test ./...                                       # 测试（评分路由与�
 go mod tidy                                         # 同步依赖
 ```
 
+**运行模式：** 同一程序通过 `mode: server`（默认）或 `mode: proxy` 运行。server 完全不抓取 RSS、文章和条目原图，负责持久化调度、入库与独立清理；proxy 主动通过带 Bearer 认证的 WebSocket 接收任务，上传处理后的 JPEG 并幂等上报结果，不需要公网入口。配置样例为 `backend/config.yaml`、`backend/config.proxy.yaml`，代理身份及明文 `token` 配置在 `openapi.proxies`；详细部署与消息协议见 `backend/docs/proxy.md`，HTTP 定义见 `backend/openapi.yaml`。单数据库只运行一个 server，可连接多个 proxy。`internal/fetcher` 仅由 proxy 调用，禁止在 server 增加上游抓取回退。
+
 **API 接口：**
 - `GET /v1/device/{device_id}/next?size=N` — 获取设备的下一条 RSS 内容（返回稳定 `item_id`，并按 `size` 附带轮换的实时行情 `stocks`，缺省 3 条）
 - `POST /v1/item/{item_id}/rating` — 评分落库，同设备同条目覆盖为最新值，不推进 `current_item_id`
@@ -75,7 +77,7 @@ go mod tidy                                         # 同步依赖
 cd backend/admin-web && npm install && npm run build   # 输出到 ../server/admin/static
 ```
 
-`POST /v1/feeds` 在 `enabled=true` 时会先同步抓取一次校验，解析失败返回 422，坏源不会入库；`enabled=false` 跳过校验。
+`POST /v1/feeds` 在 `enabled=true` 时会先通过在线 proxy 同步校验，解析失败返回 422，代理不可用返回 503、校验超时返回 504，失败不会入库；`enabled=false` 跳过校验。订阅源变更立即通知调度器，URL/启停变化递增采集版本使旧任务失效。`POST /admin/feeds/{id}/refresh` 手动刷新，`GET /admin/proxies` 查询节点。
 
 **行情：** `config.yaml` 的 `stocks.symbols` 使用腾讯行情编号（`sh`/`sz`/`bj`/`hk`/`us` 前缀），后台按 `refresh_seconds`（默认 30 秒，最小 5 秒）拉取并缓存全部行情；next 按 `size`（缺省 3，最大 32）返回该设备的轮换窗口，拉取失败保留上一份，未配置或无数据时省略 `stocks` 字段。
 
@@ -83,7 +85,9 @@ cd backend/admin-web && npm install && npm run build   # 输出到 ../server/adm
 
 **订阅源去重：** `config.yaml` 中的订阅源仅在 URL 不存在时才插入，重复运行不会更新已有记录。如需强制重新插入，删除对应数据库行即可。
 
-**日志注意：** `rss/worker.go` 在 stderr 为 TTY 时会静默 `log` 输出（`log.SetOutput(io.Discard)`）。需将 stderr 重定向或在非 TTY 环境下运行才能看到日志。
+**数据库去重：** 条目按 `(feed_id, SHA256(完整URL))` 建立唯一索引，以支持幂等上报及 MySQL 长 URL。迁移补齐历史哈希，遇到重复数据导致建索引失败时停止启动并保留原值，不自行删除或重编号条目。
+
+**日志：** server 与 proxy 均保留正常日志输出，不再因 stderr 为 TTY 而静默。
 
 ---
 

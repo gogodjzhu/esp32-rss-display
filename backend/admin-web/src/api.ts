@@ -4,7 +4,19 @@ import type {
   FeedInput,
   FeedPreview,
   FeedStatus,
+  RefreshResult,
 } from './types';
+
+/** 带 HTTP 状态码的接口错误，便于页面区分 503（无代理）与 504（超时）。 */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
 // 后端错误统一返回 {error}，这里还原成可直接展示的文案。
 async function parse<T>(res: Response): Promise<T> {
@@ -23,7 +35,7 @@ async function parse<T>(res: Response): Promise<T> {
       data && typeof data === 'object' && 'error' in data
         ? String((data as { error: unknown }).error)
         : `请求失败（HTTP ${res.status}）`;
-    throw new Error(message);
+    throw new ApiError(message, res.status);
   }
   return data as T;
 }
@@ -54,6 +66,10 @@ export const api = {
     jsonRequest<FeedStatus>(`/v1/feeds/${id}`, 'PATCH', patch),
 
   deleteFeed: (id: number) => request<void>(`/v1/feeds/${id}`, { method: 'DELETE' }),
+
+  /** 手动触发一次采集；后端返回 202，任务由采集代理执行。 */
+  refreshFeed: (id: number) =>
+    request<RefreshResult>(`/admin/feeds/${id}/refresh`, { method: 'POST' }),
 
   uploadCover: async (id: number, file: File) => {
     const form = new FormData();

@@ -1,6 +1,25 @@
 // 与后端 /admin/status、/admin/feeds/{id}/items、/admin/feeds/preview 的响应保持一致。
 // 后端是唯一数据源，这里只做类型声明。
 
+/** 采集任务状态；未知值按原样展示，避免新增状态时前端报错。 */
+export type FeedFetchState =
+  | 'waiting_proxy'
+  | 'queued'
+  | 'collecting'
+  | 'running'
+  | 'failed'
+  | 'completed'
+  | 'disabled'
+  | (string & {});
+
+export interface ProxyStatus {
+  id: string;
+  online: boolean;
+  capacity: number;
+  running: number;
+  last_seen: string;
+}
+
 export interface FeedStatus {
   id: number;
   name: string;
@@ -17,6 +36,10 @@ export interface FeedStatus {
   last_error_at: string | null;
   last_error?: string;
   last_new_item_at: string | null;
+  fetch_state: FeedFetchState;
+  last_proxy_id: string;
+  next_fetch_at: string | null;
+  image_failures: number;
 }
 
 export interface DailyCount {
@@ -42,6 +65,7 @@ export interface AdminStatus {
   database: { file?: string; bytes: number };
   ratings: RatingStats;
   items_by_day: DailyCount[];
+  proxies: ProxyStatus[];
 }
 
 export interface AdminItem {
@@ -81,4 +105,9 @@ export interface FeedInput {
   name: string;
   url: string;
   enabled: boolean;
+}
+
+/** POST /admin/feeds/{id}/refresh 的成功响应。 */
+export interface RefreshResult {
+  status: string;
 }

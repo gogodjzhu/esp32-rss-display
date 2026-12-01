@@ -4,47 +4,109 @@ package api
 // 预览用本地 httptest 服务返回 RSS，不依赖外网。
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/esp32-rss-display/backend/internal/protocol"
 	"github.com/esp32-rss-display/backend/server/database"
 	"github.com/esp32-rss-display/backend/server/models"
 )
 
-const sampleRSS = `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0">
-  <channel>
-    <title>示例订阅源</title>
-    <link>https://example.com</link>
-    <description>用于测试的订阅源</description>
-    <item>
-      <title>第一条</title>
-      <link>https://example.com/1</link>
-      <pubDate>Wed, 01 Nov 2026 08:00:00 GMT</pubDate>
-    </item>
-    <item>
-      <title>第二条</title>
-      <link>https://example.com/2</link>
-      <pubDate>Wed, 01 Nov 2026 07:00:00 GMT</pubDate>
-    </item>
-  </channel>
-</rss>`
+// mockCollector 记录 API 层转发的 URL/上下文与 Notify/Refresh 调用，
+// 让主机测试完全不访问真实订阅源。
+type mockCollector struct {
+	mu        sync.Mutex
+	previewFn func(context.Context, string) (*protocol.Preview, error)
+	refreshFn func(context.Context, uint) error
+	snapshot  protocol.Status
 
-// newRSSServer 起一个返回固定 RSS 的本地服务，返回其 URL。
-func newRSSServer(t *testing.T, body string, status int) string {
+	previewURL string
+	previewCtx context.Context
+	refreshID  uint
+	notified   int
+}
+
+func (m *mockCollector) Preview(ctx context.Context, url string) (*protocol.Preview, error) {
+	m.mu.Lock()
+	m.previewURL = url
+	m.previewCtx = ctx
+	m.mu.Unlock()
+	if m.previewFn != nil {
+		return m.previewFn(ctx, url)
+	}
+	return &protocol.Preview{URL: url}, nil
+}
+
+func (m *mockCollector) Refresh(ctx context.Context, feedID uint) error {
+	m.mu.Lock()
+	m.refreshID = feedID
+	m.mu.Unlock()
+	if m.refreshFn != nil {
+		return m.refreshFn(ctx, feedID)
+	}
+	return nil
+}
+
+func (m *mockCollector) Notify() {
+	m.mu.Lock()
+	m.notified++
+	m.mu.Unlock()
+}
+
+func (m *mockCollector) Snapshot() protocol.Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.snapshot
+}
+
+func (m *mockCollector) lastPreview() (string, context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.previewURL, m.previewCtx
+}
+
+func (m *mockCollector) lastRefreshID() uint {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refreshID
+}
+
+func (m *mockCollector) notifyCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.notified
+}
+
+// installCollector 注入测试用采集器，用例结束后恢复原值，避免全局状态串扰。
+func installCollector(t *testing.T, c Collector) {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/rss+xml")
-		w.WriteHeader(status)
-		w.Write([]byte(body))
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
+	previous := activeCollector()
+	SetCollector(c)
+	t.Cleanup(func() { SetCollector(previous) })
+}
+
+// samplePreview 返回一份固定预览，模拟采集代理的解析结果。
+func samplePreview(url string) *protocol.Preview {
+	published := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	return &protocol.Preview{
+		URL:         url,
+		Title:       "示例订阅源",
+		Description: "用于测试的订阅源",
+		ItemCount:   2,
+		Items: []protocol.PreviewItem{
+			{Title: "第一条", URL: "https://example.com/1", PublishedAt: &published},
+			{Title: "第二条", URL: "https://example.com/2"},
+		},
+	}
 }
 
 // dropFeedData 删除用例创建的订阅源及其关联数据，避免污染共享内存库
@@ -65,12 +127,20 @@ func dropFeedData(t *testing.T, feedID uint) {
 	})
 }
 
-func TestAdminPreviewFeed(t *testing.T) {
+func TestAdminPreviewFeedForwardsToCollector(t *testing.T) {
 	setupTestDB(t)
-	url := newRSSServer(t, sampleRSS, http.StatusOK)
+	mock := &mockCollector{
+		previewFn: func(_ context.Context, url string) (*protocol.Preview, error) {
+			return samplePreview(url), nil
+		},
+	}
+	installCollector(t, mock)
 
+	type ctxKey struct{}
+	raw := "https://example.com/rss.xml"
 	req := httptest.NewRequest(http.MethodPost, "/admin/feeds/preview",
-		strings.NewReader(`{"url":"`+url+`"}`))
+		strings.NewReader(`{"url":"`+raw+`"}`))
+	req = req.WithContext(context.WithValue(req.Context(), ctxKey{}, "forwarded"))
 	rec := httptest.NewRecorder()
 	AdminPreviewFeed(rec, req)
 	if rec.Code != http.StatusOK {
@@ -93,54 +163,139 @@ func TestAdminPreviewFeed(t *testing.T) {
 	if preview.Items[0].PublishedAt == nil {
 		t.Fatal("first item published_at 为空")
 	}
+
+	gotURL, gotCtx := mock.lastPreview()
+	if gotURL != raw {
+		t.Fatalf("转发 URL = %q, want %q", gotURL, raw)
+	}
+	if gotCtx == nil || gotCtx.Value(ctxKey{}) != "forwarded" {
+		t.Fatalf("未透传请求上下文: %v", gotCtx)
+	}
 }
 
-func TestAdminPreviewFeedRejectsNonFeed(t *testing.T) {
+func TestAdminPreviewFeedWithoutCollector(t *testing.T) {
 	setupTestDB(t)
-	url := newRSSServer(t, `<html><body>not a feed</body></html>`, http.StatusOK)
+	installCollector(t, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/admin/feeds/preview",
-		strings.NewReader(`{"url":"`+url+`"}`))
+		strings.NewReader(`{"url":"https://example.com/rss.xml"}`))
 	rec := httptest.NewRecorder()
 	AdminPreviewFeed(rec, req)
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("status = %d, want 422, body = %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAdminPreviewFeedProxyTimeout(t *testing.T) {
+	setupTestDB(t)
+	installCollector(t, &mockCollector{
+		previewFn: func(context.Context, string) (*protocol.Preview, error) {
+			return nil, protocol.NewError(http.StatusGatewayTimeout, "采集代理拉取超时")
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/feeds/preview",
+		strings.NewReader(`{"url":"https://slow.example/rss"}`))
+	rec := httptest.NewRecorder()
+	AdminPreviewFeed(rec, req)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAdminPreviewFeedUnknownErrorIs500(t *testing.T) {
+	setupTestDB(t)
+	installCollector(t, &mockCollector{
+		previewFn: func(context.Context, string) (*protocol.Preview, error) {
+			return nil, errors.New("采集器内部故障")
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/feeds/preview",
+		strings.NewReader(`{"url":"https://example.com/rss.xml"}`))
+	rec := httptest.NewRecorder()
+	AdminPreviewFeed(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body = %s", rec.Code, rec.Body.String())
 	}
 }
 
 func TestAdminPreviewFeedRejectsDuplicate(t *testing.T) {
 	setupTestDB(t)
-	url := newRSSServer(t, sampleRSS, http.StatusOK)
+	mock := &mockCollector{}
+	installCollector(t, mock)
+	raw := "https://dup.example/rss.xml"
 
-	feed := models.Feed{Name: "dup", URL: url, Enabled: true}
+	feed := models.Feed{Name: "dup", URL: raw, Enabled: true, Version: 1}
 	if err := database.GetDB().Create(&feed).Error; err != nil {
 		t.Fatalf("create feed: %v", err)
 	}
 	dropFeedData(t, feed.ID)
 
 	req := httptest.NewRequest(http.MethodPost, "/admin/feeds/preview",
-		strings.NewReader(`{"url":"`+url+`"}`))
+		strings.NewReader(`{"url":"`+raw+`"}`))
 	rec := httptest.NewRecorder()
 	AdminPreviewFeed(rec, req)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want 409, body = %s", rec.Code, rec.Body.String())
 	}
+	if got, _ := mock.lastPreview(); got != "" {
+		t.Fatalf("重复 URL 不应调用采集器，实际转发 %q", got)
+	}
+}
+
+// TestAdminPreviewFeedMakesNoUpstreamRequest 断言服务器不再自行请求订阅源：
+// 即使 URL 指向可达的本地服务，预览也只由采集器执行。
+func TestAdminPreviewFeedMakesNoUpstreamRequest(t *testing.T) {
+	setupTestDB(t)
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	installCollector(t, &mockCollector{
+		previewFn: func(_ context.Context, url string) (*protocol.Preview, error) {
+			return samplePreview(url), nil
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/feeds/preview",
+		strings.NewReader(`{"url":"`+srv.URL+`"}`))
+	rec := httptest.NewRecorder()
+	AdminPreviewFeed(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("服务器不应直接请求订阅源，实际命中 %d 次", got)
+	}
 }
 
 func TestCreateFeedValidatesSource(t *testing.T) {
 	setupTestDB(t)
-	bad := newRSSServer(t, `<html>nope</html>`, http.StatusOK)
+	raw := "https://bad.example/rss.xml"
+	mock := &mockCollector{
+		previewFn: func(context.Context, string) (*protocol.Preview, error) {
+			return nil, protocol.NewError(http.StatusUnprocessableEntity, "无法解析为有效的订阅源")
+		},
+	}
+	installCollector(t, mock)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/feeds",
-		strings.NewReader(`{"name":"bad","url":"`+bad+`"}`))
+		strings.NewReader(`{"name":"bad","url":"`+raw+`"}`))
 	rec := httptest.NewRecorder()
 	CreateFeed(rec, req)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422, body = %s", rec.Code, rec.Body.String())
 	}
+	if got, _ := mock.lastPreview(); got != raw {
+		t.Fatalf("创建校验应转发 URL，实际 %q", got)
+	}
 
 	var count int64
-	database.GetDB().Model(&models.Feed{}).Where("url = ?", bad).Count(&count)
+	database.GetDB().Model(&models.Feed{}).Where("url = ?", raw).Count(&count)
 	if count != 0 {
 		t.Fatalf("非法源不应入库，实际 %d 条", count)
 	}
@@ -148,10 +303,16 @@ func TestCreateFeedValidatesSource(t *testing.T) {
 
 func TestCreateFeedAcceptsValidSource(t *testing.T) {
 	setupTestDB(t)
-	good := newRSSServer(t, sampleRSS, http.StatusOK)
+	raw := "https://good.example/rss.xml"
+	mock := &mockCollector{
+		previewFn: func(_ context.Context, url string) (*protocol.Preview, error) {
+			return samplePreview(url), nil
+		},
+	}
+	installCollector(t, mock)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/feeds",
-		strings.NewReader(`{"name":"good","url":"`+good+`"}`))
+		strings.NewReader(`{"name":"good","url":"`+raw+`"}`))
 	rec := httptest.NewRecorder()
 	CreateFeed(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -159,10 +320,59 @@ func TestCreateFeedAcceptsValidSource(t *testing.T) {
 	}
 
 	var created models.Feed
-	if err := database.GetDB().Where("url = ?", good).First(&created).Error; err != nil {
+	if err := database.GetDB().Where("url = ?", raw).First(&created).Error; err != nil {
 		t.Fatalf("created feed: %v", err)
 	}
 	dropFeedData(t, created.ID)
+	if created.Version != 1 {
+		t.Fatalf("新源版本 = %d, want 1", created.Version)
+	}
+	if notify := mock.notifyCount(); notify != 1 {
+		t.Fatalf("创建成功应通知采集器 1 次，实际 %d", notify)
+	}
+}
+
+func TestCreateFeedDisabledSkipsPreview(t *testing.T) {
+	setupTestDB(t)
+	raw := "https://later.example/rss.xml"
+	mock := &mockCollector{}
+	installCollector(t, mock)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/feeds",
+		strings.NewReader(`{"name":"later","url":"`+raw+`","enabled":false}`))
+	rec := httptest.NewRecorder()
+	CreateFeed(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var created models.Feed
+	if err := database.GetDB().Where("url = ?", raw).First(&created).Error; err != nil {
+		t.Fatalf("created feed: %v", err)
+	}
+	dropFeedData(t, created.ID)
+	if got, _ := mock.lastPreview(); got != "" {
+		t.Fatalf("停用源创建不应调用预览，实际 %q", got)
+	}
+	if created.Enabled {
+		t.Fatal("暂存源应为停用状态")
+	}
+	if notify := mock.notifyCount(); notify != 1 {
+		t.Fatalf("创建成功应通知采集器 1 次，实际 %d", notify)
+	}
+}
+
+func TestCreateFeedWithoutCollector(t *testing.T) {
+	setupTestDB(t)
+	installCollector(t, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/feeds",
+		strings.NewReader(`{"name":"noproxy","url":"https://noproxy.example/rss.xml"}`))
+	rec := httptest.NewRecorder()
+	CreateFeed(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503, body = %s", rec.Code, rec.Body.String())
+	}
 }
 
 // TestAdminFeedItems 覆盖排序、分页与单条目互动聚合。

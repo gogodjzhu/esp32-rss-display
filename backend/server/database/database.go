@@ -30,18 +30,36 @@ func Init(cfg *config.DatabaseConfig) error {
 	switch cfg.Driver {
 	case "mysql":
 		db, err = gorm.Open(mysql.Open(cfg.DSN), &gorm.Config{
-			Logger: logger.Default.LogMode(logger.Info),
+			Logger: logger.Default.LogMode(logger.Warn),
 		})
 	case "sqlite":
 		fallthrough
 	default:
 		db, err = gorm.Open(sqlite.Open(cfg.DSN), &gorm.Config{
-			Logger: logger.Default.LogMode(logger.Info),
+			Logger: logger.Default.LogMode(logger.Warn),
 		})
 	}
 
 	if err != nil {
 		return fmt.Errorf("failed to connect to database: %w", err)
+	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			sqlDB.Close()
+		}
+	}()
+	if db.Dialector.Name() == "sqlite" {
+		// 单连接串行写事务，避免调度、结果入库和管理操作竞争写锁。
+		sqlDB.SetMaxOpenConns(1)
+		if err := db.Exec("PRAGMA busy_timeout=5000").Error; err != nil {
+			return err
+		}
 	}
 
 	if err := db.AutoMigrate(
@@ -51,12 +69,10 @@ func Init(cfg *config.DatabaseConfig) error {
 		&models.ItemRating{},
 		&models.DeviceItemView{},
 		&models.ItemNfcOpen{},
+		&models.FetchJob{},
 	); err != nil {
 		return fmt.Errorf("failed to migrate database: %w", err)
 	}
-
-	DB = db
-	log.Println("Database connected and migrated successfully")
 
 	if cfg.Driver == "sqlite" || cfg.Driver == "" {
 		// WAL 让读写并发更稳，避免抓取写入时阻塞 next 读取
@@ -65,12 +81,46 @@ func Init(cfg *config.DatabaseConfig) error {
 		}
 	}
 
-	// (feed_id, url) 唯一索引让抓取去重在并发下也成立；
-	// 历史库可能已有重复行，索引建不起来时只告警，不删除任何数据。
-	if err := db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_items_feed_url ON items(feed_id, url)").Error; err != nil {
-		log.Printf("[db] 唯一索引 idx_items_feed_url 创建失败（库中可能有重复条目）: %v", err)
+	// 唯一约束是重复上报的最后防线；遇到历史重复时明确停止迁移，不删除数据。
+	if err := ensureItemIdentity(db); err != nil {
+		return err
 	}
+	DB = db
+	ready = true
+	log.Println("Database connected and migrated successfully")
 
+	return nil
+}
+
+func ensureItemIdentity(db *gorm.DB) error {
+	var last uint
+	for {
+		var items []models.Item
+		if err := db.Select("id", "url", "url_hash").Where("id > ?", last).Order("id").Limit(500).Find(&items).Error; err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			break
+		}
+		for _, item := range items {
+			last = item.ID
+			if item.URLHash != "" {
+				continue
+			}
+			if err := item.BeforeCreate(db); err != nil {
+				return err
+			}
+			if err := db.Model(&models.Item{}).Where("id = ?", item.ID).Update("url_hash", item.URLHash).Error; err != nil {
+				return err
+			}
+		}
+	}
+	const index = "idx_items_feed_url_hash"
+	if !db.Migrator().HasIndex(&models.Item{}, index) {
+		if err := db.Exec("CREATE UNIQUE INDEX " + index + " ON items(feed_id, url_hash)").Error; err != nil {
+			return fmt.Errorf("创建条目去重索引失败，请先检查并处理历史重复 (feed_id, url)，原数据未删除: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -206,8 +256,8 @@ func gcImages(imageDir string) (int, error) {
 			return nil
 		}
 		if d.IsDir() {
-			// covers 目录由 gcCovers 单独管理，不能按条目引用关系清理
-			if path != imageDir && d.Name() == cover.DirName {
+			// 封面和代理上传暂存区各自管理，暂存图片尚未被条目引用。
+			if path != imageDir && (d.Name() == cover.DirName || d.Name() == ".incoming") {
 				return filepath.SkipDir
 			}
 			return nil
