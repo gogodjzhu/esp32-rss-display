@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/esp32-rss-display/backend/internal/buildinfo"
 	"github.com/esp32-rss-display/backend/internal/proxy"
 	"github.com/esp32-rss-display/backend/server/admin"
 	"github.com/esp32-rss-display/backend/server/api"
@@ -33,6 +34,8 @@ var imageDir string
 var rootCmd = &cobra.Command{Use: "server", RunE: run}
 
 func init() {
+	rootCmd.Version = buildinfo.Current().String()
+	rootCmd.SetVersionTemplate("{{.Version}}\n")
 	rootCmd.Flags().StringVar(&configPath, "config", "config.yaml", "Path to config file")
 	rootCmd.Flags().StringVar(&imageDir, "image-dir", "data/images", "Path to image directory")
 }
@@ -48,6 +51,7 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("加载配置失败: %w", err)
 	}
+	log.Printf("启动 %s: %s", cfg.Mode, buildinfo.Current())
 	ctx, cancel := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	if cfg.Mode == "proxy" {

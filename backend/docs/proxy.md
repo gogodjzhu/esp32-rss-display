@@ -8,7 +8,7 @@
 
 ```sh
 cd backend
-CGO_ENABLED=0 go build -o bin/server ./cmd/server
+make build
 ```
 
 在 server 的 `config.yaml` 中登记代理：
@@ -144,7 +144,7 @@ WebSocket 使任务和结果即时传递，源站更新仍按 RSS 轮询周期�
 ```sh
 CGO_ENABLED=0 go test ./...
 CC=gcc CGO_ENABLED=1 go test -race ./...
-CGO_ENABLED=0 go build -o bin/server ./cmd/server
+make build
 ```
 
 测试覆盖远程预览、无代理/超时分类、真实 proxy 的 RSS 与图片上报、任务过期与源变更拒绝、持久化重复确认、图片暂存隔离和管理页状态。部署时还需验证真实反向代理的 WSS Upgrade 与网络可达性。

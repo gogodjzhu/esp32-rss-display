@@ -53,7 +53,13 @@ export interface RatingStats {
   dist: number[];
 }
 
+export interface BuildInfo {
+  version: string;
+  revision: string;
+}
+
 export interface AdminStatus {
+  build?: BuildInfo;
   time: string;
   max_age_hours: number;
   fetch_interval_minutes: number;

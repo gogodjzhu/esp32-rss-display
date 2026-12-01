@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/esp32-rss-display/backend/internal/buildinfo"
 	"github.com/esp32-rss-display/backend/internal/protocol"
 	"github.com/esp32-rss-display/backend/server/config"
 	"github.com/esp32-rss-display/backend/server/database"
@@ -26,17 +27,18 @@ import (
 // AdminStatus 汇总运行状态：每个源的健康度、条目与设备规模、图片目录占用。
 // 纯只读接口，供管理页与 curl 排障使用。
 type AdminStatus struct {
-	Time         time.Time    `json:"time"`
-	MaxAgeH      int          `json:"max_age_hours"`
-	FetchMinutes int          `json:"fetch_interval_minutes"`
-	LastFetchAt  *time.Time   `json:"last_fetch_at"`
-	Feeds        []FeedStatus `json:"feeds"`
-	Items        ItemStats    `json:"items"`
-	Devices      DeviceStats  `json:"devices"`
-	Images       ImageStats   `json:"images"`
-	Database     DBStats      `json:"database"`
-	Ratings      RatingStats  `json:"ratings"`
-	ItemsByDay   []DailyCount `json:"items_by_day"`
+	Build        buildinfo.Info `json:"build"`
+	Time         time.Time      `json:"time"`
+	MaxAgeH      int            `json:"max_age_hours"`
+	FetchMinutes int            `json:"fetch_interval_minutes"`
+	LastFetchAt  *time.Time     `json:"last_fetch_at"`
+	Feeds        []FeedStatus   `json:"feeds"`
+	Items        ItemStats      `json:"items"`
+	Devices      DeviceStats    `json:"devices"`
+	Images       ImageStats     `json:"images"`
+	Database     DBStats        `json:"database"`
+	Ratings      RatingStats    `json:"ratings"`
+	ItemsByDay   []DailyCount   `json:"items_by_day"`
 	// Proxies 为采集代理在线列表；没有代理时为空数组。
 	Proxies []protocol.ProxyStatus `json:"proxies"`
 }
@@ -124,6 +126,7 @@ func AdminStatusHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status := AdminStatus{
+		Build:        buildinfo.Current(),
 		Time:         now,
 		MaxAgeH:      int(config.MaxAge().Hours()),
 		FetchMinutes: fetchIntervalMinutes(),

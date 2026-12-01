@@ -55,6 +55,11 @@ function Shell({ mode, onModeChange }: ShellProps) {
   }
 
   const compact = !screens.md;
+  const build = status?.build;
+  const baseVersion = build?.version.split('-')[0];
+  const versionLabel = baseVersion?.startsWith('v')
+    ? `${baseVersion}${build?.version === baseVersion ? '' : ' · 开发版'}`
+    : '开发版';
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
@@ -151,6 +156,15 @@ function Shell({ mode, onModeChange }: ShellProps) {
           ]}
         />
       </Layout.Content>
+      {status?.build && (
+        <Layout.Footer style={{ textAlign: 'center', padding: '12px 16px 20px' }}>
+          <Tooltip title={`${status.build.version} · ${status.build.revision}`}>
+            <Text type="secondary" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+              {versionLabel}
+            </Text>
+          </Tooltip>
+        </Layout.Footer>
+      )}
     </Layout>
   );
 }

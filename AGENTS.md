@@ -50,11 +50,14 @@ pio run --target clean           # 清理
 
 ```sh
 cd backend
-CGO_ENABLED=0 go build -o bin/server ./cmd/server   # 编译（CGO_ENABLED=0 必须设置，使用纯 Go SQLite）
+make build                                         # 自动注入 Git 版本并使用 CGO_ENABLED=0 编译
+./bin/server --version                              # 查看版本和提交号
 ./bin/server --config config.yaml                   # 运行
 go test ./...                                       # 测试（评分路由与轮播隔离）
 go mod tidy                                         # 同步依赖
 ```
+
+**后端版本：** `backend/Makefile` 使用 `git describe` 和 `git rev-parse` 自动生成版本与提交号，通过 `-ldflags` 注入 `internal/buildinfo`；管理页、`/admin/status.build` 和 `--version` 共用该信息。沿用仓库 `v*` 标签，CI 调用 `make version` 并传入 Docker 的 `VERSION`、`REVISION` 参数。详见 `backend/docs/versioning.md`。
 
 **运行模式：** 同一程序通过 `mode: server`（默认）或 `mode: proxy` 运行。server 完全不抓取 RSS、文章和条目原图，负责持久化调度、入库与独立清理；proxy 主动通过带 Bearer 认证的 WebSocket 接收任务，上传处理后的 JPEG 并幂等上报结果，不需要公网入口。配置样例为 `backend/config.yaml`、`backend/config.proxy.yaml`，代理身份及明文 `token` 配置在 `openapi.proxies`；详细部署与消息协议见 `backend/docs/proxy.md`，HTTP 定义见 `backend/openapi.yaml`。单数据库只运行一个 server，可连接多个 proxy。`internal/fetcher` 仅由 proxy 调用，禁止在 server 增加上游抓取回退。
 

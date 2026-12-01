@@ -3,12 +3,15 @@
 同一程序支持 `server` / `proxy` 两种模式。**server 已完全移除 RSS 本地抓取，所有 RSS、文章页面与条目图片均由主动连接的 proxy 获取。** 部署配置、迁移和协议见 [代理采集说明](docs/proxy.md)，HTTP 接口定义见 [openapi.yaml](openapi.yaml)。
 
 ```sh
-cd backend && CGO_ENABLED=0 go build -o bin/server ./cmd/server
+cd backend && make build
+./bin/server --version
 # 在配置文件中直接填写两端一致的 token，详见部署说明。
 ./bin/server --config config.yaml
 # 在能访问 RSS 的机器上运行，不需要公网入口。
 ./bin/server --config config.proxy.yaml
 ```
+
+管理页底部显示后端版本，悬停查看提交号。`make build` 直接根据仓库 `v*` 标签自动生成版本，CI 复用同一规则，详见 [版本说明](docs/versioning.md)。
 
 ```sh
 

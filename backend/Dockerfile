@@ -6,9 +6,14 @@ WORKDIR /src
 COPY backend/go.mod backend/go.sum ./
 RUN go mod download
 
-# 拷贝完整源码并编译
+# CI 使用 Makefile 生成版本；直接构建镜像时默认为开发版。
+ARG VERSION=dev
+ARG REVISION=unknown
+
 COPY backend/ .
-RUN CGO_ENABLED=0 go build -o /out/server ./cmd/server
+RUN CGO_ENABLED=0 go build -trimpath \
+    -ldflags "-X github.com/esp32-rss-display/backend/internal/buildinfo.Version=${VERSION} -X github.com/esp32-rss-display/backend/internal/buildinfo.Revision=${REVISION}" \
+    -o /out/server ./cmd/server
 
 FROM alpine:latest
 
