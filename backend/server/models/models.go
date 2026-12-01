@@ -48,10 +48,11 @@ func (Feed) TableName() string {
 }
 
 type Item struct {
-	ID     uint   `gorm:"primaryKey" json:"id"`
-	FeedID uint   `gorm:"column:feed_id" json:"feed_id"`
-	Title  string `gorm:"column:title" json:"title"`
-	URL    string `gorm:"column:url" json:"url"`
+	ID              uint   `gorm:"primaryKey" json:"id"`
+	FeedID          uint   `gorm:"column:feed_id" json:"feed_id"`
+	Title           string `gorm:"column:title" json:"title"`
+	TranslatedTitle string `gorm:"column:translated_title;type:text" json:"translated_title"`
+	URL             string `gorm:"column:url" json:"url"`
 	// URLHash 避免 MySQL 长 URL 索引长度限制，仍按完整原始 URL 精确去重。
 	URLHash     string     `gorm:"column:url_hash;size:64" json:"-"`
 	ImagePath   string     `gorm:"column:image_path" json:"image_path"`
@@ -90,6 +91,16 @@ type FetchJob struct {
 }
 
 func (FetchJob) TableName() string { return "fetch_jobs" }
+
+// AppSettings 只使用 ID=1 的单行记录，保存可在管理页即时修改的配置。
+type AppSettings struct {
+	ID                 uint `gorm:"primaryKey" json:"-"`
+	TranslationEnabled bool `gorm:"column:translation_enabled;not null;default:false" json:"translation_enabled"`
+}
+
+func (AppSettings) TableName() string {
+	return "app_settings"
+}
 
 type ItemRating struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`

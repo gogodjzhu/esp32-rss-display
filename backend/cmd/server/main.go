@@ -22,6 +22,7 @@ import (
 	"github.com/esp32-rss-display/backend/server/image"
 	"github.com/esp32-rss-display/backend/server/models"
 	"github.com/esp32-rss-display/backend/server/stocks"
+	"github.com/esp32-rss-display/backend/server/translate"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/cobra"
 	"gorm.io/gorm"
@@ -80,6 +81,18 @@ func runServer(ctx context.Context, cfg *config.Config) error {
 	api.SetCollector(svc)
 	defer api.SetCollector(nil)
 	initFeeds(cfg.Feeds)
+
+	// 翻译在服务器异步运行，代理结果提交后通知，不阻塞入库确认。
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	translationService := translate.NewService(db, translate.NewClient().Translate, cfg.RSS.MaxAgeDuration())
+	svc.SetAfterIngest(translationService.Notify)
+	translationDone := make(chan struct{})
+	go func() {
+		defer close(translationDone)
+		translationService.Run(workerCtx)
+	}()
+	defer func() { stopWorker(); <-translationDone }()
+
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("GET /v1/device/{device_id}/next", api.GetNextItem)
@@ -95,11 +108,12 @@ func runServer(ctx context.Context, cfg *config.Config) error {
 	mux.HandleFunc("POST /admin/feeds/preview", api.AdminPreviewFeed)
 	mux.HandleFunc("POST /admin/feeds/{id}/refresh", api.AdminRefreshFeed)
 	mux.HandleFunc("GET /admin/proxies", api.AdminProxies)
+	mux.HandleFunc("GET /admin/config", api.GetAdminConfig)
+	mux.HandleFunc("PUT /admin/config", api.PutAdminConfig(translationService.Notify))
 	mux.HandleFunc("GET /nfc/{device_id}", api.NFCRedirect)
 	svc.Mount(mux)
 	admin.Mount(mux)
 	image.Mount(mux, imageDir)
-	workerCtx, stopWorker := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { defer close(done); svc.Run(workerCtx) }()
 	defer func() { stopWorker(); <-done }()

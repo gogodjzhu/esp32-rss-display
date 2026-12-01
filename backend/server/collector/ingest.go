@@ -67,7 +67,15 @@ func (s *Service) acceptResult(proxyID string, result protocol.Result) protocol.
 	sum := sha256.Sum256(encoded)
 	hash := hex.EncodeToString(sum[:])
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	notify := false
+	defer func() {
+		fn := s.afterIngest
+		s.mu.Unlock()
+		// 入库事务已提交并释放调度锁后才通知，重放确认和失败不重复唤醒。
+		if notify && fn != nil {
+			fn()
+		}
+	}()
 	var job models.FetchJob
 	inserted := int64(0)
 	completed := false
@@ -214,6 +222,7 @@ func (s *Service) acceptResult(proxyID string, result protocol.Result) protocol.
 	ack.Accepted = true
 	ack.Terminal = true
 	if inserted > 0 {
+		notify = true
 		metrics.RSSItemsParsedTotal.Add(float64(inserted))
 	}
 	if completed && job.Kind == "fetch" && result.Error != "" {

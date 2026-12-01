@@ -41,6 +41,7 @@ type Service struct {
 	taskTimeout    time.Duration
 	previewTimeout time.Duration
 	leaseIdle      time.Duration
+	afterIngest    func()
 }
 
 type node struct {
@@ -84,6 +85,13 @@ func newID() string {
 		panic(err)
 	}
 	return hex.EncodeToString(b[:])
+}
+
+// SetAfterIngest 注册新条目提交后的通知，回调应立即返回。
+func (s *Service) SetAfterIngest(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.afterIngest = fn
 }
 
 func (s *Service) Notify() {
