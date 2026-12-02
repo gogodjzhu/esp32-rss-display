@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -53,6 +54,19 @@ type NextItemResponse struct {
 const itemOrderExpr = "COALESCE(i.published_at, i.created_at)"
 
 func pickItem(db *gorm.DB, deviceID string, now time.Time, cutoff time.Duration) (*models.Item, error) {
+	settings, err := database.GetSettings(db)
+	if err != nil {
+		return nil, err
+	}
+	return pickEligibleItem(db, deviceID, now, cutoff, settings)
+}
+
+// interestEligibility 在新内容、轮播与历史兜底中保持相同条件，缺失评分不能当成零分。
+const interestEligibility = `(f.interest_filter_enabled = ? OR
+	(i.interest_status = 'succeeded' AND i.interest_policy = ? AND i.interest_score >= ? AND i.interest_score <= 5))`
+
+func pickEligibleItem(db *gorm.DB, deviceID string, now time.Time, cutoff time.Duration, settings models.AppSettings) (*models.Item, error) {
+	policy := currentInterestPolicy(settings)
 	// cutoff <= 0 表示不设下限（兜底取全量历史）
 	lower := now.Add(-100 * 365 * 24 * time.Hour)
 	if cutoff > 0 {
@@ -62,15 +76,17 @@ func pickItem(db *gorm.DB, deviceID string, now time.Time, cutoff time.Duration)
 	var item models.Item
 	if err := db.Raw(`
 		SELECT i.* FROM items i
+		INNER JOIN feeds f ON f.id = i.feed_id
 		WHERE COALESCE(i.published_at, i.created_at) <= ?
 		  AND COALESCE(i.published_at, i.created_at) > ?
+		  AND `+interestEligibility+`
 		  AND NOT EXISTS (
 		      SELECT 1 FROM device_item_views v
 		      WHERE v.item_id = i.id AND v.device_id = ?
 		  )
 		ORDER BY `+itemOrderExpr+` DESC, i.id DESC
 		LIMIT 1
-	`, now, lower, deviceID).Scan(&item).Error; err != nil {
+	`, now, lower, false, policy, settings.InterestThreshold, deviceID).Scan(&item).Error; err != nil {
 		return nil, err
 	}
 	if item.ID != 0 {
@@ -81,12 +97,14 @@ func pickItem(db *gorm.DB, deviceID string, now time.Time, cutoff time.Duration)
 	item = models.Item{}
 	if err := db.Raw(`
 		SELECT i.* FROM items i
+		INNER JOIN feeds f ON f.id = i.feed_id
 		INNER JOIN device_item_views v ON v.item_id = i.id AND v.device_id = ?
 		WHERE COALESCE(i.published_at, i.created_at) <= ?
 		  AND COALESCE(i.published_at, i.created_at) > ?
-		ORDER BY v.last_shown_at ASC
+		  AND `+interestEligibility+`
+		ORDER BY v.last_shown_at ASC, i.id ASC
 		LIMIT 1
-	`, deviceID, now, lower).Scan(&item).Error; err != nil {
+	`, deviceID, now, lower, false, policy, settings.InterestThreshold).Scan(&item).Error; err != nil {
 		return nil, err
 	}
 	if item.ID == 0 {
@@ -153,16 +171,29 @@ func GetNextItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	maxAge := config.MaxAge()
-
-	item, err := pickItem(db, deviceID, now, maxAge)
+	settings, err := database.GetSettings(db)
 	if err != nil {
-		// 兜底：没有 max_age 内的内容时（如停机很久），放宽到全量历史，
-		// 宁可播旧内容也不要让设备停在错误页。
-		item, err = pickItem(db, deviceID, now, 0)
-		if err != nil {
-			http.Error(w, "No items available", http.StatusNotFound)
+		http.Error(w, "Failed to read settings", http.StatusInternalServerError)
+		return
+	}
+	item, err := pickEligibleItem(db, deviceID, now, maxAge, settings)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// 历史兜底只放宽时间，兴趣条件始终保留。
+		item, err = pickEligibleItem(db, deviceID, now, 0, settings)
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// 暂无可推送内容是正常状态，不记录曝光或推进设备游标。
+		if err := db.Model(&models.Device{}).Where("device_id = ?", deviceID).Update("last_seen", now).Error; err != nil {
+			http.Error(w, "Failed to update device", http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err != nil {
+		http.Error(w, "Failed to select item", http.StatusInternalServerError)
+		return
 	}
 
 	recordView(db, deviceID, item.ID, now)
@@ -200,12 +231,8 @@ func GetNextItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	title := item.Title
-	if item.TranslatedTitle != "" {
-		if cfg, err := database.GetSettings(db); err != nil {
-			log.Printf("[next] 读取翻译配置失败: %v", err)
-		} else if cfg.TranslationEnabled {
-			title = item.TranslatedTitle
-		}
+	if item.TranslatedTitle != "" && settings.TranslationEnabled {
+		title = item.TranslatedTitle
 	}
 
 	resp := NextItemResponse{

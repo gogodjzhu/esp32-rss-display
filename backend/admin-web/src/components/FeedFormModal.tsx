@@ -45,6 +45,7 @@ interface FormValues {
   name: string;
   url: string;
   enabled: boolean;
+  interest_filter_enabled: boolean;
   cover?: UploadFile[];
 }
 
@@ -68,6 +69,7 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
       name: feed?.name ?? '',
       url: feed?.url ?? '',
       enabled: feed?.enabled ?? true,
+      interest_filter_enabled: feed?.interest_filter_enabled ?? false,
       cover: [],
     });
     setUrl(feed?.url ?? '');
@@ -125,6 +127,7 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
         name: values.name.trim(),
         url: values.url.trim(),
         enabled: values.enabled,
+        interest_filter_enabled: values.interest_filter_enabled,
       };
       const saved = feed
         ? await api.updateFeed(feed.id, payload)
@@ -161,7 +164,13 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
     const rawURL = String(form.getFieldValue('url') ?? '').trim();
     setSavingDraft(true);
     try {
-      const saved = await api.createFeed({ name, url: rawURL, enabled: false });
+      const interestFilter = Boolean(form.getFieldValue('interest_filter_enabled'));
+      const saved = await api.createFeed({
+        name,
+        url: rawURL,
+        enabled: false,
+        interest_filter_enabled: interestFilter,
+      });
       const file = form.getFieldValue('cover')?.[0]?.originFileObj;
       if (file) {
         try {
@@ -264,10 +273,18 @@ export function FeedFormModal({ open, feed, onCancel, onSaved }: Props) {
             <Form.Item label="状态" name="enabled" valuePropName="checked">
               <Switch checkedChildren="启用" unCheckedChildren="停用" />
             </Form.Item>
+            <Form.Item label="兴趣过滤" name="interest_filter_enabled" valuePropName="checked">
+              <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+            </Form.Item>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              开启后按「配置」页的兴趣偏好为该源条目评分并过滤。
+            </Text>
             {isNew && (
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                新增时会真实抓取一次校验，保存可能需要几秒。
-              </Text>
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  新增时会真实抓取一次校验，保存可能需要几秒。
+                </Text>
+              </div>
             )}
           </Col>
         </Row>

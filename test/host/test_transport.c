@@ -134,6 +134,47 @@ int main(void)
     const char embedded[] = "{\"title\":\"x\"}\0trailing";
     response(embedded, sizeof(embedded) - 1, sizeof(embedded) - 1, 200, true);
     assert(backend_client_next(&config, &item).error == ESP_ERR_INVALID_RESPONSE);
+    net_result_t content_result = {.error = ESP_OK, .http_status = 200};
+    assert(backend_client_classify_next(&content_result) == BACKEND_NEXT_CONTENT);
+
+    /* HTTP 204：后端暂无内容。next 恢复为成功的空结果并保留状态码，
+     * 输出被清零，不能当作可展示条目。 */
+    content_item_t no_item;
+    memset(&no_item, 0xff, sizeof(no_item));
+    response("", 0, 0, 204, true);
+    net_result_t no_content = backend_client_next(&config, &no_item);
+    assert(no_content.error == ESP_OK && no_content.http_status == 204);
+    assert(backend_client_classify_next(&no_content) == BACKEND_NEXT_NO_CONTENT);
+    assert(no_item.id == 0 && no_item.title[0] == '\0'
+        && no_item.image_url[0] == '\0' && no_item.stock_count == 0);
+    /* 连续空结果始终归为“暂无内容”，控制器据此不计失败，也就不会触发重启 */
+    unsigned failures = 0;
+    for (int i = 0; i < 64; i++) {
+        response("", 0, 0, 204, true);
+        net_result_t repeated = backend_client_next(&config, &no_item);
+        assert(repeated.http_status == 204);
+        if (backend_client_classify_next(&repeated) == BACKEND_NEXT_FAILURE) failures++;
+    }
+    assert(failures == 0);
+    /* 重试间隔必须足够长，避免 204 触发紧密轮询 */
+    assert(BACKEND_NO_CONTENT_RETRY_MS >= 5000);
+
+    /* 即使 204 伴随读取错误，仍按“暂无内容”处理，而不是故障 */
+    net_result_t odd_no_content = {.error = ESP_FAIL, .http_status = 204};
+    assert(backend_client_classify_next(&odd_no_content) == BACKEND_NEXT_NO_CONTENT);
+
+    /* 真实 500 仍是故障，必须继续计入失败并保留旧画面 */
+    response("", 0, 0, 500, true);
+    net_result_t server_error = backend_client_next(&config, &no_item);
+    assert(server_error.error == ESP_ERR_INVALID_RESPONSE && server_error.http_status == 500);
+    assert(backend_client_classify_next(&server_error) == BACKEND_NEXT_FAILURE);
+
+    /* 图片请求的 204 不能被当作正常图片：传输层仍报错，交给下载降级路径 */
+    http_blob_t image_blob = {.data = (void *)1, .size = 1};
+    response("", 0, 0, 204, true);
+    net_result_t image_result = http_transport_get("http://host/image.jpg", NULL, 32768, 100, &image_blob);
+    assert(image_result.error == ESP_ERR_INVALID_RESPONSE && image_result.http_status == 204);
+    assert(!image_blob.data && !image_blob.size);
     response("", 0, 0, 201, true);
     assert(backend_client_rate(&config, 42, 5).error == ESP_OK);
     assert(!strcmp(last_url, "http://backend/v1/item/42/rating") && credentials == 1 && cleanups == 1);
@@ -142,6 +183,6 @@ int main(void)
     assert(backend_client_rate(&config, 42, 5).error == ESP_ERR_INVALID_RESPONSE && cleanups == 1);
     response("", 0, 0, 200, true);
     assert(backend_client_rate(&config, 0, 5).error == ESP_ERR_INVALID_ARG && !cleanups);
-    puts("PASS: fragmented transport, bounds, truncation, failures, credentials, backend contracts");
+    puts("PASS: fragmented transport, bounds, truncation, failures, credentials, 204 no-content, backend contracts");
     return 0;
 }

@@ -73,9 +73,12 @@ go mod tidy                                         # 同步依赖
 - `GET /admin/status` — 管理页概览数据：每个源的健康度、条目/NFC/评分/展示统计、近 14 天每日新增
 - `GET /admin/feeds/{id}/items?limit=&offset=` — 单个订阅源的条目列表（管理页抽屉）
 - `POST /admin/feeds/preview` — 新增订阅源前的真实抓取校验，返回源标题与样例条目
-- `GET /admin/config` / `PUT /admin/config` — 管理页「配置」tab 的运行期配置；目前支持 `translation_enabled`（RSS 标题英译中开关）
+- `GET /admin/config` / `PUT /admin/config` — 管理页运行期配置，支持 `translation_enabled`、`interest_preferences` 和 `interest_threshold`；PUT 仅更新提交字段。
+- `GET /admin/interest/status` / `POST /admin/interest/retry` / `POST /admin/interest/rescore` — 兴趣评分状态、恢复重试和显式重评。
 
 **标题翻译：** `app_settings.translation_enabled` 默认关闭，管理页保存立即生效。server 后台分批翻译保留期内的英文标题（Google 公开接口优先、MyMemory 兜底，无需 Key），proxy 新条目提交后由 collector 通知翻译服务，翻译不阻塞采集确认；结果缓存到 `items.translated_title`。`next` 在开启且存在译文时返回译文，否则返回原标题；关闭后不再发起新翻译。
+
+**兴趣过滤：** server 使用 OpenRouter 原生 Decisions API 调用 Jev（默认 `~typesafe/jev-latest`），密钥直接从 `interest.api_key` 配置读取，不进入管理页响应。订阅源 `interest_filter_enabled` 默认关闭；开启后基于原标题和全局偏好异步保存 0～5 小数分数、实际模型及任务状态。`next` 的新条目、轮播与历史兜底均只放行当前策略有效且达到阈值的条目，待评分、失败和旧策略结果不放行。改阈值不重评，改偏好或显式重评立即失效旧结果。无可推送内容返回 HTTP 204，固件保留画面、30 秒重试，不累计故障。详见 `backend/docs/interest.md`；启用前须先升级支持 204 的固件。
 
 **管理页前端：** 源码在 `backend/admin-web/`（Vite + React + Ant Design + Recharts），构建产物提交到 `server/admin/static/` 并由 `go:embed` 打进二进制——Go 构建与 Docker 不需要 Node。改完前端需重新构建：
 

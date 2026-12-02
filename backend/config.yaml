@@ -15,6 +15,14 @@ server:
   host: 0.0.0.0
   port: 8088
 
+# server 使用 Jev 原生 Decisions API 异步评分，直接在 api_key 填入 OpenRouter 密钥。
+# 保存并重启 server 后，在管理页填写偏好并开启订阅源的兴趣过滤。
+interest:
+  model: "~typesafe/jev-latest"
+  api_key: ""
+  timeout_seconds: 30
+  concurrency: 2
+
 rss:
   fetch_interval_minutes: 15
   image_width: 320

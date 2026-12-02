@@ -21,9 +21,10 @@ import (
 // 抓取循环每轮都从库里读 feeds，改动下一轮即生效。
 
 type feedRequest struct {
-	Name    *string `json:"name"`
-	URL     *string `json:"url"`
-	Enabled *bool   `json:"enabled"`
+	Name                  *string `json:"name"`
+	URL                   *string `json:"url"`
+	Enabled               *bool   `json:"enabled"`
+	InterestFilterEnabled *bool   `json:"interest_filter_enabled"`
 }
 
 // 自定义封面单文件上限；内容会重新编码为 320×240 JPEG，不需要保留原图。
@@ -100,6 +101,9 @@ func CreateFeed(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		feed.Enabled = *req.Enabled
 	}
+	if req.InterestFilterEnabled != nil {
+		feed.InterestFilterEnabled = *req.InterestFilterEnabled
+	}
 
 	db := database.GetDB()
 	var existing models.Feed
@@ -117,12 +121,20 @@ func CreateFeed(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := db.Create(&feed).Error; err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if feed.InterestFilterEnabled {
+			if err := validateInterestEnable(tx); err != nil {
+				return err
+			}
+		}
+		return tx.Create(&feed).Error
+	}); err != nil {
+		writeInterestMutationError(w, err)
 		return
 	}
 	// 新源入库后通知调度器立即纳入排期。
 	notifyCollector()
+	notifyInterest()
 	writeJSON(w, http.StatusCreated, feed)
 }
 
@@ -181,6 +193,9 @@ func UpdateFeed(w http.ResponseWriter, r *http.Request) {
 		updates["enabled"] = *req.Enabled
 		resetTask = true
 	}
+	if req.InterestFilterEnabled != nil {
+		updates["interest_filter_enabled"] = *req.InterestFilterEnabled
+	}
 	if len(updates) == 0 {
 		writeError(w, http.StatusBadRequest, "没有需要更新的字段")
 		return
@@ -196,8 +211,15 @@ func UpdateFeed(w http.ResponseWriter, r *http.Request) {
 		updates["last_error_at"] = nil
 	}
 
-	if err := db.Model(&feed).Updates(updates).Error; err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if req.InterestFilterEnabled != nil && *req.InterestFilterEnabled {
+			if err := validateInterestEnable(tx); err != nil {
+				return err
+			}
+		}
+		return tx.Model(&feed).Updates(updates).Error
+	}); err != nil {
+		writeInterestMutationError(w, err)
 		return
 	}
 	// 用新变量重新读取：被置空的 *time.Time 字段不会回写旧指针。
@@ -208,6 +230,7 @@ func UpdateFeed(w http.ResponseWriter, r *http.Request) {
 	}
 	// 启用、禁用或换 URL 后都通知调度器重新计算任务。
 	notifyCollector()
+	notifyInterest()
 	writeJSON(w, http.StatusOK, updated)
 }
 

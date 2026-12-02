@@ -9,6 +9,7 @@ import {
   Grid,
   Input,
   Space,
+  Switch,
   Table,
   Tooltip,
   Typography,
@@ -166,6 +167,19 @@ export function FeedsPage({ feeds, proxies, loading, onChanged }: Props) {
     }
   }
 
+  // 列表里直接切换该源的兴趣过滤，无需进入编辑弹窗。
+  async function toggleInterest(feed: FeedStatus) {
+    try {
+      await api.updateFeed(feed.id, {
+        interest_filter_enabled: !feed.interest_filter_enabled,
+      });
+      message.success(feed.interest_filter_enabled ? '已关闭兴趣过滤' : '已开启兴趣过滤');
+      onChanged();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function refreshFeed(feed: FeedStatus) {
     try {
       await api.refreshFeed(feed.id);
@@ -248,6 +262,25 @@ export function FeedsPage({ feeds, proxies, loading, onChanged }: Props) {
         const health = healthOf(feed);
         return <Badge status={health.status} text={health.text} />;
       },
+    },
+    {
+      title: '兴趣过滤',
+      key: 'interest_filter',
+      width: 96,
+      align: 'center',
+      render: (_, feed) => (
+        // 阻止冒泡，避免点开关时同时打开条目抽屉
+        <div onClick={(event) => event.stopPropagation()}>
+          <Tooltip title={feed.interest_filter_enabled ? '关闭该源的兴趣过滤' : '开启该源的兴趣过滤'}>
+            <Switch
+              size="small"
+              checked={feed.interest_filter_enabled}
+              onChange={() => void toggleInterest(feed)}
+              aria-label="兴趣过滤开关"
+            />
+          </Tooltip>
+        </div>
+      ),
     },
     {
       title: '采集状态',

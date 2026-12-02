@@ -47,6 +47,8 @@ void app_controller_request_restart(unsigned delay_ms)
 }
 
 #define MAX_CONSECUTIVE_FAILURES 30
+/* 真实故障后的快速重试间隔；暂无内容使用 backend_client 的独立间隔 */
+#define FAILURE_RETRY_MS 5000
 
 static void record_error(net_result_t result)
 {
@@ -99,14 +101,28 @@ static void receive_results(int64_t now)
     network_result_t result;
     while (network_worker_receive(&result)) {
         if (result.job.kind == NETWORK_NEXT && result.job.request_id == s_app.next_id) {
-            if (result.api.error == ESP_OK && s_app.online) {
+            backend_next_result_t kind = backend_client_classify_next(&result.api);
+            if (kind == BACKEND_NEXT_CONTENT && s_app.online) {
                 if (s_app.has_candidate) free(s_app.candidate.jpeg.data);
                 s_app.candidate = result;
                 s_app.has_candidate = true;
+            } else if (kind == BACKEND_NEXT_NO_CONTENT) {
+                /* HTTP 204：后端暂无符合条件的内容。保留当前画面、丢弃尚未
+                 * 展示的候选，30 秒后重试；不累计失败、不推进当前条目，
+                 * 也不写入内容快照，避免空结果被当作已展示内容。 */
+                free(result.jpeg.data);
+                if (s_app.has_candidate) {
+                    free(s_app.candidate.jpeg.data);
+                    s_app.has_candidate = false;
+                }
+                s_app.next_pending = false;
+                s_app.retry_at = now + BACKEND_NO_CONTENT_RETRY_MS;
+                if (!s_app.has_content) ui_animation_show_no_content();
             } else {
+                /* 传输/协议故障；离线期间到达的成功结果也按此路径丢弃 */
                 free(result.jpeg.data);
                 s_app.next_pending = false;
-                s_app.retry_at = now + 5000;
+                s_app.retry_at = now + FAILURE_RETRY_MS;
                 record_error(result.api);
                 if (!s_app.has_content) ui_animation_show_error();
             }

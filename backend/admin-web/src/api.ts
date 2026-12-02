@@ -1,10 +1,12 @@
 import type {
   AdminConfig,
+  AdminConfigUpdate,
   AdminItemList,
   AdminStatus,
   FeedInput,
   FeedPreview,
   FeedStatus,
+  InterestStatus,
   RefreshResult,
 } from './types';
 
@@ -63,8 +65,20 @@ export const api = {
 
   getConfig: () => request<AdminConfig>('/admin/config'),
 
-  updateConfig: (input: AdminConfig) =>
+  /** 只提交明确修改的字段，后端按字段更新。 */
+  updateConfig: (input: AdminConfigUpdate) =>
     jsonRequest<AdminConfig>('/admin/config', 'PUT', input),
+
+  /** 兴趣过滤服务状态：是否配置、模型、暂停与各阶段队列计数。 */
+  interestStatus: () => request<InterestStatus>('/admin/interest/status'),
+
+  /** 恢复暂停并重试失败条目；无请求体。 */
+  interestRetry: () =>
+    request<InterestStatus>('/admin/interest/retry', { method: 'POST' }),
+
+  /** 重评所有开启过滤源的保留期内条目；无请求体。 */
+  interestRescore: () =>
+    request<InterestStatus>('/admin/interest/rescore', { method: 'POST' }),
 
   createFeed: (input: FeedInput) => jsonRequest<FeedStatus>('/v1/feeds', 'POST', input),
 

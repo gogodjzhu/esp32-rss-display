@@ -44,17 +44,18 @@ type AdminStatus struct {
 }
 
 type FeedStatus struct {
-	ID          uint    `json:"id"`
-	Name        string  `json:"name"`
-	URL         string  `json:"url"`
-	Enabled     bool    `json:"enabled"`
-	CoverPath   string  `json:"cover_image_path"`
-	ItemsToday  int64   `json:"items_today"`
-	ItemsTotal  int64   `json:"items_total"`
-	ShownTotal  int64   `json:"shown_total"`
-	NfcOpens    int64   `json:"nfc_opens"`
-	RatingCount int64   `json:"rating_count"`
-	RatingAvg   float64 `json:"rating_avg"`
+	ID                    uint    `json:"id"`
+	Name                  string  `json:"name"`
+	URL                   string  `json:"url"`
+	Enabled               bool    `json:"enabled"`
+	InterestFilterEnabled bool    `json:"interest_filter_enabled"`
+	CoverPath             string  `json:"cover_image_path"`
+	ItemsToday            int64   `json:"items_today"`
+	ItemsTotal            int64   `json:"items_total"`
+	ShownTotal            int64   `json:"shown_total"`
+	NfcOpens              int64   `json:"nfc_opens"`
+	RatingCount           int64   `json:"rating_count"`
+	RatingAvg             float64 `json:"rating_avg"`
 	// LastSuccessAt 为最近一次抓取成功时间。
 	LastSuccessAt *time.Time `json:"last_success_at"`
 	LastErrorAt   *time.Time `json:"last_error_at"`
@@ -151,14 +152,15 @@ func AdminStatusHandler(w http.ResponseWriter, r *http.Request) {
 	byFeed := map[uint]*FeedStatus{}
 	for _, f := range feeds {
 		fs := FeedStatus{
-			ID:            f.ID,
-			Name:          f.Name,
-			URL:           f.URL,
-			Enabled:       f.Enabled,
-			CoverPath:     f.CoverImagePath,
-			LastSuccessAt: f.LastSuccessAt,
-			LastErrorAt:   f.LastErrorAt,
-			LastError:     f.LastError,
+			ID:                    f.ID,
+			Name:                  f.Name,
+			URL:                   f.URL,
+			Enabled:               f.Enabled,
+			InterestFilterEnabled: f.InterestFilterEnabled,
+			CoverPath:             f.CoverImagePath,
+			LastSuccessAt:         f.LastSuccessAt,
+			LastErrorAt:           f.LastErrorAt,
+			LastError:             f.LastError,
 			// 节点、排期与图片失败数保存在模型里，任务瞬时状态来自采集器快照。
 			LastProxyID:   f.LastProxyID,
 			NextFetchAt:   f.NextFetchAt,
@@ -401,16 +403,23 @@ func fetchIntervalMinutes() int {
 // 单个订阅源的条目列表（管理页抽屉）
 // ---------------------------------------------------------------------------
 type adminItem struct {
-	ID          uint       `json:"id"`
-	Title       string     `json:"title"`
-	URL         string     `json:"url"`
-	ImageURL    string     `json:"image_url"`
-	PublishedAt *time.Time `json:"published_at"`
-	CreatedAt   time.Time  `json:"created_at"`
-	ShowCount   int64      `json:"show_count"`
-	NfcOpens    int64      `json:"nfc_opens"`
-	RatingCount int64      `json:"rating_count"`
-	RatingAvg   float64    `json:"rating_avg"`
+	ID                 uint       `json:"id"`
+	Title              string     `json:"title"`
+	URL                string     `json:"url"`
+	ImageURL           string     `json:"image_url"`
+	PublishedAt        *time.Time `json:"published_at"`
+	CreatedAt          time.Time  `json:"created_at"`
+	ShowCount          int64      `json:"show_count"`
+	NfcOpens           int64      `json:"nfc_opens"`
+	RatingCount        int64      `json:"rating_count"`
+	RatingAvg          float64    `json:"rating_avg"`
+	InterestScore      *float64   `json:"interest_score"`
+	InterestStatus     string     `json:"interest_status"`
+	InterestStale      bool       `json:"interest_stale"`
+	InterestConfidence *float64   `json:"interest_confidence"`
+	InterestScoredAt   *time.Time `json:"interest_scored_at"`
+	InterestModel      string     `json:"interest_model"`
+	InterestError      string     `json:"interest_error"`
 }
 
 type adminItemList struct {
@@ -473,16 +482,29 @@ func AdminFeedItems(w http.ResponseWriter, r *http.Request) {
 		Items: make([]adminItem, 0, len(items)),
 		Total: total,
 	}
+	settings, err := database.GetSettings(db)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取兴趣配置失败")
+		return
+	}
+	policy := currentInterestPolicy(settings)
 	index := make(map[uint]int, len(items))
 	ids := make([]uint, 0, len(items))
 	for i, item := range items {
 		list.Items = append(list.Items, adminItem{
-			ID:          item.ID,
-			Title:       item.Title,
-			URL:         item.URL,
-			ImageURL:    "/image/" + strconv.FormatUint(uint64(item.ID), 10) + ".jpg",
-			PublishedAt: item.PublishedAt,
-			CreatedAt:   item.CreatedAt,
+			ID:                 item.ID,
+			Title:              item.Title,
+			URL:                item.URL,
+			ImageURL:           "/image/" + strconv.FormatUint(uint64(item.ID), 10) + ".jpg",
+			PublishedAt:        item.PublishedAt,
+			CreatedAt:          item.CreatedAt,
+			InterestScore:      item.InterestScore,
+			InterestStatus:     item.InterestStatus,
+			InterestStale:      item.InterestScore != nil && (item.InterestPolicy != policy || item.InterestStatus != "succeeded"),
+			InterestConfidence: item.InterestConfidence,
+			InterestScoredAt:   item.InterestScoredAt,
+			InterestModel:      item.InterestModel,
+			InterestError:      item.InterestError,
 		})
 		index[item.ID] = i
 		ids = append(ids, item.ID)

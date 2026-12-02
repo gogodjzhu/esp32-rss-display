@@ -20,11 +20,12 @@ func (Device) TableName() string {
 }
 
 type Feed struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	Name      string    `gorm:"column:name" json:"name"`
-	URL       string    `gorm:"column:url" json:"url"`
-	Enabled   bool      `gorm:"column:enabled" json:"enabled"`
-	CreatedAt time.Time `gorm:"column:created_at" json:"created_at"`
+	ID                    uint      `gorm:"primaryKey" json:"id"`
+	Name                  string    `gorm:"column:name" json:"name"`
+	URL                   string    `gorm:"column:url" json:"url"`
+	Enabled               bool      `gorm:"column:enabled" json:"enabled"`
+	InterestFilterEnabled bool      `gorm:"not null;default:false" json:"interest_filter_enabled"`
+	CreatedAt             time.Time `gorm:"column:created_at" json:"created_at"`
 	// 采集版本隔离 URL 修改、启停与旧任务；调度信息由服务器维护。
 	Version       uint64     `gorm:"not null;default:1" json:"version"`
 	ETag          string     `gorm:"column:etag" json:"-"`
@@ -49,7 +50,7 @@ func (Feed) TableName() string {
 
 type Item struct {
 	ID              uint   `gorm:"primaryKey" json:"id"`
-	FeedID          uint   `gorm:"column:feed_id" json:"feed_id"`
+	FeedID          uint   `gorm:"column:feed_id;index" json:"feed_id"`
 	Title           string `gorm:"column:title" json:"title"`
 	TranslatedTitle string `gorm:"column:translated_title;type:text" json:"translated_title"`
 	URL             string `gorm:"column:url" json:"url"`
@@ -58,6 +59,18 @@ type Item struct {
 	ImagePath   string     `gorm:"column:image_path" json:"image_path"`
 	PublishedAt *time.Time `gorm:"column:published_at" json:"published_at"`
 	CreatedAt   time.Time  `gorm:"column:created_at" json:"created_at"`
+	// 兴趣评分与设备人工评分独立，空分数不等于零分；策略标识隔离旧偏好结果。
+	InterestScore         *float64   `json:"interest_score"`
+	InterestStatus        string     `gorm:"size:16;not null;default:'';index" json:"interest_status"`
+	InterestPolicy        string     `gorm:"size:64;not null;default:''" json:"-"`
+	InterestModel         string     `gorm:"size:128" json:"interest_model"`
+	InterestConfidence    *float64   `json:"interest_confidence"`
+	InterestProbabilities string     `gorm:"type:text" json:"-"`
+	InterestScoredAt      *time.Time `json:"interest_scored_at"`
+	InterestAttempts      int        `gorm:"not null;default:0" json:"-"`
+	InterestRetryAt       *time.Time `gorm:"index" json:"-"`
+	InterestLeaseUntil    *time.Time `json:"-"`
+	InterestError         string     `gorm:"type:text" json:"interest_error"`
 }
 
 func (Item) TableName() string {
@@ -94,8 +107,11 @@ func (FetchJob) TableName() string { return "fetch_jobs" }
 
 // AppSettings 只使用 ID=1 的单行记录，保存可在管理页即时修改的配置。
 type AppSettings struct {
-	ID                 uint `gorm:"primaryKey" json:"-"`
-	TranslationEnabled bool `gorm:"column:translation_enabled;not null;default:false" json:"translation_enabled"`
+	ID                  uint    `gorm:"primaryKey" json:"-"`
+	TranslationEnabled  bool    `gorm:"column:translation_enabled;not null;default:false" json:"translation_enabled"`
+	InterestPreferences string  `gorm:"type:text" json:"interest_preferences"`
+	InterestThreshold   float64 `gorm:"not null;default:3" json:"interest_threshold"`
+	InterestRevision    uint64  `gorm:"not null;default:1" json:"-"`
 }
 
 func (AppSettings) TableName() string {

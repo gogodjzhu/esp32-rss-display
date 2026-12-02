@@ -18,7 +18,10 @@ static void worker(void *arg)
         network_result_t result = {.job = job};
         if (job.kind == NETWORK_NEXT) {
             result.api = backend_client_next(&config, &result.item);
-            if (result.api.error == ESP_OK && result.item.image_url[0]) {
+            /* 204 空结果没有条目，也不得触发图片下载；图片请求自身的 204
+             * 仍由 http_transport 判为错误并交给下载降级路径。 */
+            if (backend_client_classify_next(&result.api) == BACKEND_NEXT_CONTENT
+                && result.item.image_url[0]) {
                 /* 图片来自外部主机时也不携带 API 凭证 */
                 result.image = http_transport_get(result.item.image_url, NULL, 32768, 15000, &result.jpeg);
             }

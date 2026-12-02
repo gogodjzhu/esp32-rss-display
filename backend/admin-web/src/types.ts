@@ -25,6 +25,8 @@ export interface FeedStatus {
   name: string;
   url: string;
   enabled: boolean;
+  /** 是否按全局兴趣偏好为该源条目评分并过滤；默认关闭。 */
+  interest_filter_enabled: boolean;
   cover_image_path: string;
   items_today: number;
   items_total: number;
@@ -74,6 +76,15 @@ export interface AdminStatus {
   proxies: ProxyStatus[];
 }
 
+/** 条目兴趣评分状态；未知值按原样处理，避免新增状态时前端报错。 */
+export type InterestItemState =
+  | 'pending'
+  | 'processing'
+  | 'succeeded'
+  | 'failed'
+  | ''
+  | (string & {});
+
 export interface AdminItem {
   id: number;
   title: string;
@@ -85,6 +96,15 @@ export interface AdminItem {
   nfc_opens: number;
   rating_count: number;
   rating_avg: number;
+  /** 兴趣评分（0..5，小数）；未评分时为 null。 */
+  interest_score: number | null;
+  interest_status: InterestItemState;
+  /** 偏好或阈值变更后旧评分会被标记为过期。 */
+  interest_stale: boolean;
+  interest_confidence: number | null;
+  interest_scored_at: string | null;
+  interest_model: string;
+  interest_error: string;
 }
 
 export interface AdminItemList {
@@ -111,6 +131,7 @@ export interface FeedInput {
   name: string;
   url: string;
   enabled: boolean;
+  interest_filter_enabled: boolean;
 }
 
 /** POST /admin/feeds/{id}/refresh 的成功响应。 */
@@ -122,4 +143,29 @@ export interface RefreshResult {
 export interface AdminConfig {
   /** 英文标题翻译开关；开启后后台排队翻译，关闭时设备端一律使用原标题。 */
   translation_enabled: boolean;
+  /** 兴趣偏好的自然语言描述，用于生成条目兴趣评分。 */
+  interest_preferences: string;
+  /** 兴趣评分阈值（0..5，步长 0.1），低于阈值的条目在设备端过滤。 */
+  interest_threshold: number;
+}
+
+/**
+ * PUT /admin/config 只提交明确修改的字段。
+ * 后端按提供字段更新，避免翻译开关与兴趣配置互相覆盖。
+ */
+export type AdminConfigUpdate = Partial<
+  Pick<AdminConfig, 'translation_enabled' | 'interest_preferences' | 'interest_threshold'>
+>;
+
+/** /admin/interest/status 以及 retry/rescore 成功后返回的兴趣过滤服务状态。 */
+export interface InterestStatus {
+  configured: boolean;
+  model: string;
+  paused: boolean;
+  last_success_at: string | null;
+  last_error: string;
+  pending: number;
+  processing: number;
+  succeeded: number;
+  failed: number;
 }

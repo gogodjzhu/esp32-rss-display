@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/esp32-rss-display/backend/server/config"
 	"github.com/esp32-rss-display/backend/server/database"
 	"github.com/esp32-rss-display/backend/server/image"
+	"github.com/esp32-rss-display/backend/server/interest"
 	"github.com/esp32-rss-display/backend/server/models"
 	"github.com/esp32-rss-display/backend/server/stocks"
 	"github.com/esp32-rss-display/backend/server/translate"
@@ -86,10 +88,20 @@ func runServer(ctx context.Context, cfg *config.Config) error {
 	defer api.SetCollector(nil)
 	initFeeds(cfg.Feeds)
 
-	// 翻译在服务器异步运行，代理结果提交后通知，不阻塞入库确认。
+	// 翻译和兴趣评分在入库事务提交后唤醒，不阻塞采集确认。
 	workerCtx, stopWorker := context.WithCancel(ctx)
+	defer stopWorker()
+	interestCfg := cfg.Interest.WithDefaults()
+	apiKey := strings.TrimSpace(interestCfg.APIKey)
+	interestClient := interest.NewClient(apiKey, interestCfg.Model, time.Duration(interestCfg.TimeoutSeconds)*time.Second)
+	interestService := interest.NewService(db, interestCfg, cfg.RSS.MaxAgeDuration(), interestClient.Score, apiKey != "")
+	api.SetInterestService(interestService)
+	defer api.SetInterestService(nil)
+	interestDone := make(chan struct{})
+	go func() { defer close(interestDone); interestService.Run(workerCtx) }()
+	defer func() { stopWorker(); <-interestDone }()
 	translationService := translate.NewService(db, translate.NewClient().Translate, cfg.RSS.MaxAgeDuration())
-	svc.SetAfterIngest(translationService.Notify)
+	svc.SetAfterIngest(func() { translationService.Notify(); interestService.Notify() })
 	translationDone := make(chan struct{})
 	go func() {
 		defer close(translationDone)
@@ -114,6 +126,9 @@ func runServer(ctx context.Context, cfg *config.Config) error {
 	mux.HandleFunc("GET /admin/proxies", api.AdminProxies)
 	mux.HandleFunc("GET /admin/config", api.GetAdminConfig)
 	mux.HandleFunc("PUT /admin/config", api.PutAdminConfig(translationService.Notify))
+	mux.HandleFunc("GET /admin/interest/status", api.GetInterestStatus)
+	mux.HandleFunc("POST /admin/interest/retry", api.RetryInterest)
+	mux.HandleFunc("POST /admin/interest/rescore", api.RescoreInterest)
 	mux.HandleFunc("GET /nfc/{device_id}", api.NFCRedirect)
 	svc.Mount(mux)
 	admin.Mount(mux)
@@ -166,7 +181,22 @@ func initFeeds(feeds []config.FeedConfig) {
 			log.Printf("查询订阅源失败: %v", err)
 			continue
 		}
-		if err := db.Create(&models.Feed{Name: f.Name, URL: f.URL, Enabled: f.Enabled, Version: 1}).Error; err != nil {
+		feed := models.Feed{Name: f.Name, URL: f.URL, Enabled: f.Enabled, Version: 1, InterestFilterEnabled: f.InterestFilterEnabled}
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			if feed.InterestFilterEnabled {
+				settings, err := database.LockSettings(tx)
+				if err != nil {
+					return err
+				}
+				if settings.InterestPreferences == "" {
+					return fmt.Errorf("开启兴趣过滤前须在管理页保存兴趣偏好")
+				}
+				if config.AppConfig == nil || strings.TrimSpace(config.AppConfig.Interest.APIKey) == "" {
+					return fmt.Errorf("开启兴趣过滤前须配置 OpenRouter API Key")
+				}
+			}
+			return tx.Create(&feed).Error
+		}); err != nil {
 			log.Printf("创建订阅源 %s 失败: %v", f.Name, err)
 		}
 	}

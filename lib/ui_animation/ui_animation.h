@@ -10,6 +10,8 @@ void ui_animation_init(void);
 void ui_animation_task(void);
 void ui_animation_show_loading(void);
 void ui_animation_show_error(void);
+/* 后端返回 204 且当前无画面时的等待提示；已有画面时不要调用 */
+void ui_animation_show_no_content(void);
 void ui_animation_show_no_network(const char *ap_ssid);
 typedef struct {
     const char *firmware;

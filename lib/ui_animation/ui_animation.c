@@ -107,6 +107,30 @@ void ui_animation_show_error(void)
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x2d0a0a), LV_PART_MAIN);
 }
 
+void ui_animation_show_no_content(void)
+{
+    ui_reset_screen();
+
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x1a1a2e), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
+
+    lv_obj_t *label = lv_label_create(scr);
+    const lv_font_t *font = cjk_font_get(18);
+    if (font) {
+        lv_obj_set_style_text_font(label, font, LV_PART_MAIN);
+        lv_label_set_text(label, "暂无符合兴趣的内容");
+    } else {
+        /* 字体分区不可用时回退英文，避免默认字体显示乱码 */
+        lv_label_set_text(label, "No content available");
+    }
+    lv_obj_set_style_text_color(label, lv_color_hex(0xcccccc), LV_PART_MAIN);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(label, 280);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+}
+
 void ui_animation_task(void)
 {
     lv_timer_handler();

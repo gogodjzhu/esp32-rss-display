@@ -18,6 +18,7 @@ type Config struct {
 	Feeds    []FeedConfig   `yaml:"feeds"`
 	OpenAPI  OpenAPIConfig  `yaml:"openapi"`
 	Proxy    ProxyConfig    `yaml:"proxy"`
+	Interest InterestConfig `yaml:"interest"`
 }
 
 type DatabaseConfig struct {
@@ -44,6 +45,33 @@ type ProxyConfig struct {
 	Concurrency int    `yaml:"concurrency"`
 	StateDir    string `yaml:"state_dir"`
 	MaxCacheMB  int    `yaml:"max_cache_mb"`
+}
+
+// InterestConfig 只在 server 使用，密钥从配置文件读取，不进入管理页响应。
+type InterestConfig struct {
+	Model          string `yaml:"model"`
+	APIKey         string `yaml:"api_key" json:"-"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	Concurrency    int    `yaml:"concurrency"`
+}
+
+func DefaultInterestConfig() InterestConfig {
+	return InterestConfig{Model: "~typesafe/jev-latest", TimeoutSeconds: 30, Concurrency: 2}
+}
+
+// WithDefaults 兼容程序内直接构造配置和未提供新增配置的旧部署。
+func (c InterestConfig) WithDefaults() InterestConfig {
+	d := DefaultInterestConfig()
+	if c.Model == "" {
+		c.Model = d.Model
+	}
+	if c.TimeoutSeconds == 0 {
+		c.TimeoutSeconds = d.TimeoutSeconds
+	}
+	if c.Concurrency == 0 {
+		c.Concurrency = d.Concurrency
+	}
+	return c
 }
 
 type RSSConfig struct {
@@ -73,9 +101,10 @@ type StockSymbol struct {
 	Name string `yaml:"name"`
 }
 type FeedConfig struct {
-	Name    string `yaml:"name"`
-	URL     string `yaml:"url"`
-	Enabled bool   `yaml:"enabled"`
+	Name                  string `yaml:"name"`
+	URL                   string `yaml:"url"`
+	Enabled               bool   `yaml:"enabled"`
+	InterestFilterEnabled bool   `yaml:"interest_filter_enabled"`
 }
 
 var AppConfig *Config
@@ -98,6 +127,7 @@ func Load(path string) (*Config, error) {
 		Server:   ServerConfig{Host: "0.0.0.0", Port: 8080},
 		RSS:      RSSConfig{FetchIntervalMinutes: 15, ImageWidth: 320, ImageHeight: 240, MaxAgeHours: 72, ImageResizeFilter: "catmullrom"},
 		Proxy:    ProxyConfig{Concurrency: 4, StateDir: "data/proxy", MaxCacheMB: 128},
+		Interest: DefaultInterestConfig(),
 	}
 	dec := yaml.NewDecoder(strings.NewReader(string(data)))
 	dec.KnownFields(true)
@@ -124,6 +154,15 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Proxy.MaxCacheMB < 1 || cfg.Proxy.MaxCacheMB > 10240 {
 		return nil, fmt.Errorf("proxy.max_cache_mb 必须为 1~10240")
+	}
+	if strings.TrimSpace(cfg.Interest.Model) == "" {
+		return nil, fmt.Errorf("interest.model 不能为空")
+	}
+	if cfg.Interest.TimeoutSeconds < 1 || cfg.Interest.TimeoutSeconds > 120 {
+		return nil, fmt.Errorf("interest.timeout_seconds 必须为 1~120")
+	}
+	if cfg.Interest.Concurrency < 1 || cfg.Interest.Concurrency > 8 {
+		return nil, fmt.Errorf("interest.concurrency 必须为 1~8")
 	}
 	AppConfig = &cfg
 	return &cfg, nil

@@ -26,6 +26,49 @@ interface Props {
   onClose: () => void;
 }
 
+/** 评分详情放在 Tooltip，列表里只展示分数与过期标记。 */
+function interestDetail(item: AdminItem): string {
+  const parts: string[] = [];
+  if (typeof item.interest_score === 'number') parts.push(`分数 ${item.interest_score.toFixed(2)}`);
+  if (typeof item.interest_confidence === 'number') {
+    parts.push(`置信度 ${item.interest_confidence.toFixed(2)}`);
+  }
+  if (item.interest_model) parts.push(`模型 ${item.interest_model}`);
+  if (item.interest_scored_at) parts.push(`评分时间 ${formatTime(item.interest_scored_at)}`);
+  if (item.interest_stale) parts.push('评分已过期，可重新评分');
+  if (item.interest_error) parts.push(`错误 ${item.interest_error}`);
+  return parts.join(' · ') || '暂无评分详情';
+}
+
+/** 关闭过滤时显示「未开启」；开启时按状态展示进度、分数或失败原因。 */
+function InterestLine({ item, enabled }: { item: AdminItem; enabled: boolean }) {
+  if (!enabled) return <Text type="secondary">兴趣过滤未开启</Text>;
+
+  const status = (item.interest_status || '').toLowerCase();
+  if (status === 'pending') return <Text type="secondary">兴趣评分排队中</Text>;
+  if (status === 'processing') return <Text type="secondary">兴趣评分中</Text>;
+  if (status === 'failed') {
+    return (
+      <Tooltip title={item.interest_error || '兴趣评分失败'}>
+        <Text type="danger">兴趣评分失败</Text>
+      </Tooltip>
+    );
+  }
+
+  if (typeof item.interest_score === 'number') {
+    return (
+      <Tooltip title={interestDetail(item)}>
+        <span>
+          兴趣 <Text strong>{item.interest_score.toFixed(2)}</Text>
+          {item.interest_stale && <Text type="warning"> · 过期</Text>}
+        </span>
+      </Tooltip>
+    );
+  }
+
+  return <Text type="secondary">未评分</Text>;
+}
+
 /** 单个订阅源的条目抽屉：标题 + 原文跳转 + 互动数据，移动端全屏。 */
 export function FeedItemsDrawer({ feed, open, onClose }: Props) {
   const { token } = antdTheme.useToken();
@@ -143,6 +186,7 @@ export function FeedItemsDrawer({ feed, open, onClose }: Props) {
                       ★ {item.rating_avg.toFixed(1)}（{item.rating_count}）
                     </span>
                   )}
+                  <InterestLine item={item} enabled={Boolean(feed?.interest_filter_enabled)} />
                 </Space>
               }
             />
