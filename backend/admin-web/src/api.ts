@@ -60,8 +60,17 @@ export const api = {
 
   preview: (url: string) => jsonRequest<FeedPreview>('/admin/feeds/preview', 'POST', { url }),
 
-  feedItems: (id: number, offset = 0, limit = 30) =>
-    request<AdminItemList>(`/admin/feeds/${id}/items?offset=${offset}&limit=${limit}`),
+  feedItems: (
+    id: number,
+    offset = 0,
+    limit = 30,
+    options: { query?: string; hideFiltered?: boolean; signal?: AbortSignal } = {},
+  ) => {
+    const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+    if (options.query) params.set('q', options.query);
+    if (options.hideFiltered) params.set('hide_filtered', 'true');
+    return request<AdminItemList>(`/admin/feeds/${id}/items?${params}`, { signal: options.signal });
+  },
 
   getConfig: () => request<AdminConfig>('/admin/config'),
 

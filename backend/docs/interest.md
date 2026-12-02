@@ -8,7 +8,7 @@ server 通过 OpenRouter 原生 Decisions API 为 RSS 标题评估兴趣分数�
 2. 在 server 使用的配置文件中填写 `interest.api_key`，更新并重启后端。容器部署修改挂载的 server 配置文件；systemd 部署修改启动命令 `--config` 指向的文件。
 3. 在管理页「配置」填写「兴趣偏好」和「推送阈值」并保存。
 4. 在订阅源列表或编辑弹窗开启「兴趣过滤」。已有源和新增源默认关闭，首次开启会补评保留期内已有条目。
-5. 在条目抽屉查看分数和评分状态，在配置页查看服务状态、重试失败任务或重新评分。
+5. 在条目抽屉查看分数和评分状态。默认开启「隐藏被过滤条目」，仅显示当前有效且达到阈值的评分结果；关闭开关可查看低分、待评分、失败和过期条目。标题搜索同时匹配原文和译文，覆盖整个订阅源；开启标题翻译后优先显示已有译文，悬浮标题旁的翻译图标可查看原文。在配置页查看服务状态、重试失败任务或重新评分。
 
 `backend/config.yaml` 的模型连接参数：
 
@@ -66,7 +66,7 @@ interest:
 - `PUT /admin/config`：按提供字段更新，拒绝未知字段、空值、错误类型和越界阈值；省略字段保留原值。
 - `POST /v1/feeds`、`PATCH /v1/feeds/{id}`：支持布尔字段 `interest_filter_enabled`，开关变化不使正在采集的任务失效。
 - `GET /admin/status`：每个源增加 `interest_filter_enabled`。
-- `GET /admin/feeds/{id}/items`：每条增加 `interest_score`、`interest_status`、`interest_stale`、`interest_confidence`、`interest_scored_at`、`interest_model`、`interest_error`。过期评分只供展示，不可推送。
+- `GET /admin/feeds/{id}/items`：每条增加 `interest_score`、`interest_status`、`interest_stale`、`interest_confidence`、`interest_scored_at`、`interest_model`、`interest_error`。过期评分只供展示，不可推送。可选 `q` 按原标题或译文做子串搜索（英文忽略大小写，`%`、`_` 按普通字符匹配），`hide_filtered=true` 按设备端兴趣规则隐藏被过滤条目，省略时返回全部；搜索和过滤均先于 `limit`/`offset` 分页，`total` 与 `has_more` 基于筛选后的集合。`title` 遵循翻译开关，有译文时附带 `original_title` 供对照，无译文时回退原标题。
 - `GET /admin/interest/status`：返回 `configured`、`model`、`paused`、`last_success_at`、`last_error` 和 `pending/processing/succeeded/failed` 数量。数量只统计开启过滤源中保留期内的条目，最近成功时间取仍存在的评分记录。
 - `POST /admin/interest/retry`：恢复服务并立即安排失败条目重试，返回状态；不重评成功条目。
 - `POST /admin/interest/rescore`：立即失效旧策略并安排重评，返回状态。

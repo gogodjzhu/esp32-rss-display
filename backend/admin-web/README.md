@@ -29,5 +29,5 @@ npm run build    # 输出到 ../server/admin/static
 - `src/pages/FeedsPage.tsx`：「订阅源」表格与操作菜单
 - `src/pages/ConfigPage.tsx`：「配置」运行期开关（英文标题翻译）
 - `src/components/FeedFormModal.tsx`：新增/编辑弹窗，新增前必须校验预览
-- `src/components/FeedItemsDrawer.tsx`：单源条目抽屉
+- `src/components/FeedItemsDrawer.tsx`：单源条目抽屉，支持隐藏被兴趣过滤的条目、原文/译文标题搜索，以及译文优先展示和原文悬浮对照
 - `src/api.ts`、`src/types.ts`：后端接口封装与类型

@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Avatar,
   Button,
   Drawer,
   Empty,
   Grid,
+  Input,
   List,
   Space,
   Spin,
+  Switch,
   Tooltip,
   Typography,
   theme as antdTheme,
 } from 'antd';
-import { LinkOutlined, PictureOutlined } from '@ant-design/icons';
+import { LinkOutlined, PictureOutlined, SearchOutlined, TranslationOutlined } from '@ant-design/icons';
 import { api } from '../api';
 import { fromNow, formatTime } from '../format';
 import type { AdminItem, FeedStatus } from '../types';
@@ -79,33 +81,56 @@ export function FeedItemsDrawer({ feed, open, onClose }: Props) {
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [search, setSearch] = useState('');
+  const [query, setQuery] = useState('');
+  const [hideFiltered, setHideFiltered] = useState(true);
+  const requestRef = useRef<AbortController | null>(null);
+  const feedID = feed?.id;
+  const filterEnabled = Boolean(feed?.interest_filter_enabled);
+  const filtering = hideFiltered && filterEnabled;
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(search.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   const load = useCallback(
     async (offset: number) => {
-      if (!feed) return;
+      if (!open || feedID === undefined) return;
+      // 切换源、搜索或过滤条件时取消旧请求，避免晚到的响应覆盖新列表。
+      requestRef.current?.abort();
+      const controller = new AbortController();
+      requestRef.current = controller;
       setLoading(true);
       setError('');
       try {
-        const page = await api.feedItems(feed.id, offset, PAGE_SIZE);
+        const page = await api.feedItems(feedID, offset, PAGE_SIZE, {
+          query,
+          hideFiltered: filtering,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
         setItems((prev) => (offset === 0 ? page.items : [...prev, ...page.items]));
         setTotal(page.total);
         setHasMore(page.has_more);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     },
-    [feed],
+    [open, feedID, query, filtering],
   );
 
   useEffect(() => {
-    if (!open || !feed) return;
     setItems([]);
     setTotal(0);
     setHasMore(false);
     void load(0);
-  }, [open, feed, load]);
+    return () => requestRef.current?.abort();
+  }, [load]);
 
   return (
     <Drawer
@@ -116,7 +141,7 @@ export function FeedItemsDrawer({ feed, open, onClose }: Props) {
         <Space direction="vertical" size={0}>
           <Text strong>{feed?.name ?? ''}</Text>
           <Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>
-            共 {total} 条 · 最近新增 {fromNow(feed?.last_new_item_at)}
+            {query || filtering ? '符合条件' : '共'} {total} 条 · 最近新增 {fromNow(feed?.last_new_item_at)}
           </Text>
         </Space>
       }
@@ -128,6 +153,33 @@ export function FeedItemsDrawer({ feed, open, onClose }: Props) {
         )
       }
     >
+      <Space direction="vertical" size={12} style={{ width: '100%', marginBottom: 16 }}>
+        <Input
+          allowClear
+          prefix={<SearchOutlined />}
+          placeholder="搜索标题（支持原文和译文）"
+          aria-label="搜索条目标题"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+        />
+        <Space size={8} wrap>
+          <Switch
+            size="small"
+            checked={filtering}
+            disabled={!filterEnabled}
+            onChange={setHideFiltered}
+            aria-label="隐藏被过滤条目"
+          />
+          <Tooltip
+            title={filterEnabled
+              ? '仅显示当前兴趣评分达到阈值的条目；待评分、失败和过期评分也会隐藏'
+              : '该订阅源尚未开启兴趣过滤'}
+          >
+            <Text type="secondary">隐藏被过滤条目</Text>
+          </Tooltip>
+        </Space>
+      </Space>
+
       {error && (
         <Empty
           description={error}
@@ -137,7 +189,10 @@ export function FeedItemsDrawer({ feed, open, onClose }: Props) {
       )}
 
       {!error && !loading && items.length === 0 && (
-        <Empty description="该源还没有抓取到条目" style={{ marginTop: 48 }} />
+        <Empty
+          description={query || filtering ? '没有符合条件的条目，可调整搜索或关闭隐藏开关' : '该源还没有抓取到条目'}
+          style={{ marginTop: 48 }}
+        />
       )}
 
       <List
@@ -170,9 +225,22 @@ export function FeedItemsDrawer({ feed, open, onClose }: Props) {
                 />
               }
               title={
-                <Link href={item.url} target="_blank" ellipsis>
-                  {item.title || '（无标题）'}
-                </Link>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                  <Link href={item.url} target="_blank" ellipsis style={{ minWidth: 0 }}>
+                    {item.title || '（无标题）'}
+                  </Link>
+                  {item.original_title && (
+                    <Tooltip title={`原文：${item.original_title}`}>
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<TranslationOutlined />}
+                        aria-label="查看原标题"
+                        style={{ flexShrink: 0, color: token.colorTextSecondary }}
+                      />
+                    </Tooltip>
+                  )}
+                </div>
               }
               description={
                 <Space size={12} wrap style={{ fontSize: 12 }}>

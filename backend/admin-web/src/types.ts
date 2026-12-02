@@ -88,6 +88,8 @@ export type InterestItemState =
 export interface AdminItem {
   id: number;
   title: string;
+  /** 显示译文时返回原标题，供悬浮对照。 */
+  original_title?: string;
   url: string;
   image_url: string;
   published_at: string | null;
@@ -99,7 +101,7 @@ export interface AdminItem {
   /** 兴趣评分（0..5，小数）；未评分时为 null。 */
   interest_score: number | null;
   interest_status: InterestItemState;
-  /** 偏好或阈值变更后旧评分会被标记为过期。 */
+  /** 偏好变更、显式重评或任务未成功时，旧评分会被标记为过期。 */
   interest_stale: boolean;
   interest_confidence: number | null;
   interest_scored_at: string | null;

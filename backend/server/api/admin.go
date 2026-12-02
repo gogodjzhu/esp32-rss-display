@@ -405,6 +405,7 @@ func fetchIntervalMinutes() int {
 type adminItem struct {
 	ID                 uint       `json:"id"`
 	Title              string     `json:"title"`
+	OriginalTitle      string     `json:"original_title,omitempty"`
 	URL                string     `json:"url"`
 	ImageURL           string     `json:"image_url"`
 	PublishedAt        *time.Time `json:"published_at"`
@@ -466,34 +467,53 @@ func AdminFeedItems(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	settings, err := database.GetSettings(db)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取条目配置失败")
+		return
+	}
+	policy := currentInterestPolicy(settings)
+	query := db.Model(&models.Item{}).Table("items AS i").Where("i.feed_id = ?", id)
+	if keyword := strings.TrimSpace(r.URL.Query().Get("q")); keyword != "" {
+		// 将通配符按普通字符匹配，避免搜索 % 或 _ 时意外返回全部条目。
+		pattern := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(strings.ToLower(keyword)) + "%"
+		query = query.Where("(LOWER(i.title) LIKE ? ESCAPE '!' OR LOWER(i.translated_title) LIKE ? ESCAPE '!')", pattern, pattern)
+	}
+	if r.URL.Query().Get("hide_filtered") == "true" {
+		// 与设备端复用资格条件，待评分、失败和旧策略结果也不能放行。
+		query = query.Joins("INNER JOIN feeds f ON f.id = i.feed_id").
+			Where(interestEligibility, false, policy, settings.InterestThreshold)
+	}
+
+	var total int64
+	if err := query.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	var items []models.Item
-	if err := db.Where("feed_id = ?", id).
-		Order("COALESCE(published_at, created_at) DESC, id DESC").
+	if err := query.Select("i.*").
+		Order("COALESCE(i.published_at, i.created_at) DESC, i.id DESC").
 		Limit(limit).Offset(offset).
 		Find(&items).Error; err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	var total int64
-	db.Model(&models.Item{}).Where("feed_id = ?", id).Count(&total)
-
 	list := adminItemList{
 		Items: make([]adminItem, 0, len(items)),
 		Total: total,
 	}
-	settings, err := database.GetSettings(db)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取兴趣配置失败")
-		return
-	}
-	policy := currentInterestPolicy(settings)
 	index := make(map[uint]int, len(items))
 	ids := make([]uint, 0, len(items))
 	for i, item := range items {
+		title, originalTitle := item.Title, ""
+		if settings.TranslationEnabled && item.TranslatedTitle != "" && item.TranslatedTitle != item.Title {
+			title, originalTitle = item.TranslatedTitle, item.Title
+		}
 		list.Items = append(list.Items, adminItem{
 			ID:                 item.ID,
-			Title:              item.Title,
+			Title:              title,
+			OriginalTitle:      originalTitle,
 			URL:                item.URL,
 			ImageURL:           "/image/" + strconv.FormatUint(uint64(item.ID), 10) + ".jpg",
 			PublishedAt:        item.PublishedAt,
