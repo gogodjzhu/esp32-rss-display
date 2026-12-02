@@ -200,6 +200,55 @@ func TestProxyIngestionAndDurableAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestProxyIngestionStripsURLFragments(t *testing.T) {
+	s, srv, db := testService(t, 0)
+	feed := models.Feed{Name: "remote", URL: "https://example.com/rss", Enabled: true}
+	if err := db.Create(&feed).Error; err != nil {
+		t.Fatal(err)
+	}
+	known := models.Item{FeedID: feed.ID, Title: "已入库", URL: "https://example.com/known"}
+	if err := db.Create(&known).Error; err != nil {
+		t.Fatal(err)
+	}
+	s.Notify()
+	c := dialProxy(t, srv)
+	task := readTask(t, c)
+	result := protocol.Result{ID: newID(), TaskID: task.ID, Lease: task.Lease, Items: []protocol.Item{
+		{Title: "已有条目的新锚点", URL: known.URL + "#section"},
+		{Title: "帖子", URL: "https://www.v2ex.com/t/1261435#reply56"},
+		{Title: "同帖新回复", URL: "https://www.v2ex.com/t/1261435#reply60"},
+		{Title: "同帖无锚点", URL: "https://www.v2ex.com/t/1261435"},
+		{Title: "其他源", URL: "https://example.com/article?ref=%23value#intro"},
+		{Title: "其他源另一锚点", URL: "https://example.com/article?ref=%23value#details"},
+		{Title: "不同查询参数", URL: "https://example.com/article?ref=other#"},
+	}}
+	if ack := sendResult(t, c, result); !ack.Accepted {
+		t.Fatalf("入库失败 %+v", ack)
+	}
+	// 清洗只作用于入库副本，原始结果重放仍应通过幂等确认。
+	if ack := sendResult(t, c, result); !ack.Accepted {
+		t.Fatalf("重复上报未确认 %+v", ack)
+	}
+	var items []models.Item
+	if err := db.Where("feed_id = ?", feed.ID).Order("id").Find(&items).Error; err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		known.URL,
+		"https://www.v2ex.com/t/1261435",
+		"https://example.com/article?ref=%23value",
+		"https://example.com/article?ref=other",
+	}
+	if len(items) != len(want) {
+		t.Fatalf("去锚点后应保留 %d 条，实际 %+v", len(want), items)
+	}
+	for i, item := range items {
+		if item.URL != want[i] {
+			t.Fatalf("条目 URL 不符：got %q, want %q", item.URL, want[i])
+		}
+	}
+}
+
 func TestProxyAuthenticationAndFeedListing(t *testing.T) {
 	_, srv, db := testService(t, 0)
 	resp, err := http.Get(srv.URL + "/openapi/v1/feeds")

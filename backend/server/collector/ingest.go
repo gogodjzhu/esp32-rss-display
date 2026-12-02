@@ -103,6 +103,8 @@ func (s *Service) acceptResult(proxyID string, result protocol.Result) protocol.
 			if job.Kind == "fetch" {
 				if result.Error == "" {
 					for _, item := range result.Items {
+						// 锚点不参与条目标识，去重和保存统一使用清洗后的 URL。
+						item.URL, _, _ = strings.Cut(item.URL, "#")
 						published := item.PublishedAt
 						if published != nil && published.After(now) {
 							t := now
