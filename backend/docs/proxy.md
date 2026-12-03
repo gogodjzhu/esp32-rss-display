@@ -89,28 +89,30 @@ proxy 不需要开放监听端口，只需能向 server 建立出站 HTTPS/WSS �
 
 结果 HTTP 响应：200 为已持久化；409 表示任务失效或结果非法，可终止重传；503 表示暂未持久化，应保留结果并重试。认证错误为 401。上传也会在任务失效时返回 409。
 
-## WebSocket 协议 v1
+## WebSocket 协议 v2
 
-消息结构的权威定义为 `internal/protocol/protocol.go`。每条消息包含 `version: 1` 和 `type`。
+消息结构的权威定义为 `internal/protocol/protocol.go`。每条消息包含 `version: 2` 和 `type`。代理与服务器的协议版本必须一致，不一致会在握手阶段被拒绝，因此升级 server 时必须同步升级所有 proxy。
 
-客户端首先发送：
+客户端首先发送 `hello`，除身份与并发外还声明自己可执行的 `capabilities`（任务类型列表）；server 只会把某类型任务分配给声明支持该类型的代理：
 
 ```json
-{"version":1,"type":"hello","proxy_id":"proxy-01","capacity":4}
+{"version":2,"type":"hello","proxy_id":"proxy-01","capacity":4,"capabilities":["backfill","fetch","preview","translate"]}
 ```
 
 server 验证身份与配置一致后返回 `welcome`，同一身份只允许一个连接。此后：
 
 | type | 方向 | 内容 |
 | --- | --- | --- |
-| task | server → proxy | task 对象，kind 为 fetch、preview 或 backfill |
+| task | server → proxy | task 对象，kind 为 fetch、preview、backfill 或 translate |
 | cancel | server → proxy | task_id、lease；终止失效轮次 |
 | progress | proxy → server | task_id、lease；执行与重传期间约每 20 秒发送 |
 | result | proxy → server | result 对象 |
 | ack | server → proxy | ack 对象；accepted 或 terminal 为 true 时清理本地缓存 |
 | error | server → proxy | 协议错误说明 |
 
-任务携带服务器生成的 id、lease、deadline，以及 URL、采集版本、图片规格、条件请求头、已知条目 URL 或历史图片补全列表。fetch/backfill 硬截止为 5 分钟，preview 为 25 秒；超过 90 秒没有任务进度可被回收。WebSocket ping/pong 只代表连接存活，不替代任务进度。
+任务携带服务器生成的 id、kind、lease、deadline。fetch 家族（fetch/preview/backfill）把 URL、采集版本、图片规格、条件请求头、已知条目 URL 或历史图片补全列表放在扁平字段；其余任务类型把类型专属请求放在 `payload`。
+
+fetch/backfill 硬截止为 5 分钟，preview 为 25 秒，translate 为 30 秒；超过 90 秒没有任务进度可被回收。WebSocket ping/pong 只代表连接存活，不替代任务进度。
 
 结果示例：
 
@@ -139,6 +141,17 @@ server 验证身份与配置一致后返回 `welcome`，同一身份只允许一
 结果采用至少一次投递，server 使用任务执行凭证、结果 ID 与内容摘要实现幂等确认；ACK 丢失后可以原样重传。proxy 在收到确认前保留结果和图片，使用有容量上限的持久缓存并在重启后恢复。连接保持期间每 5 秒重试未完成的上传和上报，断开连接不会取消在途采集。采集阶段提前预留剩余时间的 20%（最多 30 秒）用于上传和上报；租约失效时 server 返回 terminal，proxy 清除对应缓存，server 重新安排刷新。
 
 WebSocket 使任务和结果即时传递，源站更新仍按 RSS 轮询周期发现。
+
+## 扩展任务类型
+
+任务链路按「公共信封 + 类型负载」解耦，新增一种任务不需要改动调度、租约、确认、持久缓存与重传逻辑：
+
+1. 在 `internal/protocol` 定义请求/结果负载与 kind 常量。类型专属数据一律放 `Task.Payload` / `Result.Payload`，不要往 `Task`/`Result` 顶层加字段。
+2. proxy 侧在 `internal/fetcher` 注册执行器：`fetcher.Register(kind, executor)`。执行器用 `task.PayloadInto(...)` 读取请求、`result.SetPayload(...)` 写入结果；注册后该 kind 会随 `capabilities` 自动上报给 server。
+3. server 侧在 `collector.kindHandlers` 注册处理器，提供 `validate`（校验成功结果）与 `apply`（事务内落库），并可按需提供创建任务的入口（参考 `Preview`/`Translate` 的同步等待模式）。
+4. 非订阅源任务创建 `FetchJob` 时把 `FeedID` 置 0，其余调度、租约与清理逻辑自动复用。
+
+以 translate 为例：server 的 `translate` 服务把一批标题打包为 `TranslateRequest`（最多 `protocol.MaxTranslateItems` 条），交给 `collector.Translate` 创建 `translate` 任务并同步等待；proxy 的 `fetcher.translateExecutor` 逐条调用翻译接口并返回 `TranslateResponse`（单条失败只标记该条，不影响同批）；server 的 `collector.kindHandlers["translate"]` 校验结果，成功译文由翻译服务回写 `items.translated_title`。
 
 ## 验证
 

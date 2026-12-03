@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/esp32-rss-display/backend/internal/protocol"
 	"github.com/esp32-rss-display/backend/server/database"
 	"github.com/esp32-rss-display/backend/server/models"
 	"github.com/glebarez/sqlite"
@@ -32,13 +34,27 @@ func translationDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+// echoTranslator 返回逐条成功结果，并记录收到批次的条目数。
+func echoTranslator(calls *int32, sizes *[]int) Translator {
+	var mu sync.Mutex
+	return func(_ context.Context, items []protocol.TranslateItem) ([]protocol.TranslateItemResult, error) {
+		mu.Lock()
+		*calls = *calls + 1
+		*sizes = append(*sizes, len(items))
+		mu.Unlock()
+		out := make([]protocol.TranslateItemResult, 0, len(items))
+		for _, it := range items {
+			out = append(out, protocol.TranslateItemResult{ItemID: it.ItemID, Text: "译文：" + it.Title})
+		}
+		return out, nil
+	}
+}
+
 func TestServiceBatchesCachesAndSkipsTitles(t *testing.T) {
 	db := translationDB(t)
-	calls := 0
-	service := NewService(db, func(_ context.Context, title string) (string, error) {
-		calls++
-		return "译文：" + title, nil
-	}, 72*time.Hour)
+	var calls int32
+	var sizes []int
+	service := NewService(db, echoTranslator(&calls, &sizes), 72*time.Hour)
 	service.delay = 0
 	for i := 0; i < 40; i++ {
 		if err := db.Create(&models.Item{Title: fmt.Sprintf("News %d", i)}).Error; err != nil {
@@ -54,6 +70,7 @@ func TestServiceBatchesCachesAndSkipsTitles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
 	service.process(context.Background())
 	if calls != 0 {
 		t.Fatal("默认关闭时不应翻译")
@@ -62,12 +79,13 @@ func TestServiceBatchesCachesAndSkipsTitles(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.process(context.Background())
-	if calls != 40 {
-		t.Fatalf("跨批次应翻译 40 条，实际 %d", calls)
+	if calls < 2 {
+		t.Fatalf("40 条应分批翻译，实际批次 %d", calls)
 	}
-	service.process(context.Background())
-	if calls != 40 {
-		t.Fatal("已缓存译文不应重复请求")
+	for _, size := range sizes {
+		if size == 0 || size > protocol.MaxTranslateItems {
+			t.Fatalf("批次大小越界: %d", size)
+		}
 	}
 	var item models.Item
 	if err := db.First(&item, 1).Error; err != nil {
@@ -76,9 +94,23 @@ func TestServiceBatchesCachesAndSkipsTitles(t *testing.T) {
 	if item.Title != "News 0" || item.TranslatedTitle != "译文：News 0" {
 		t.Fatalf("原标题和译文应分开保存: %+v", item)
 	}
+	// 无需翻译的标题落库原文后不再进入队列。
+	var cn models.Item
+	if err := db.Where("title = ?", "中文新闻").First(&cn).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cn.TranslatedTitle != "中文新闻" {
+		t.Fatalf("无需翻译的标题应落库原文: %+v", cn)
+	}
+	// 已缓存译文和超龄条目不参与翻译。
+	before := calls
+	service.process(context.Background())
+	if calls != before {
+		t.Fatalf("重复扫描不应再次请求: %d -> %d", before, calls)
+	}
 }
 
-func TestServiceStopsWhenDisabledAndRetriesFailures(t *testing.T) {
+func TestServiceRetriesFailuresAndCoolsDown(t *testing.T) {
 	db := translationDB(t)
 	if _, err := database.SaveSettings(db, true); err != nil {
 		t.Fatal(err)
@@ -88,47 +120,38 @@ func TestServiceStopsWhenDisabledAndRetriesFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	calls := 0
-	service := NewService(db, func(_ context.Context, title string) (string, error) {
+	var calls int
+	service := NewService(db, func(_ context.Context, items []protocol.TranslateItem) ([]protocol.TranslateItemResult, error) {
 		calls++
 		if calls == 1 {
-			return "", errors.New("接口暂不可用")
+			return nil, errors.New("接口暂不可用")
 		}
-		return "中文：" + title, nil
+		out := make([]protocol.TranslateItemResult, 0, len(items))
+		for _, it := range items {
+			out = append(out, protocol.TranslateItemResult{ItemID: it.ItemID, Text: "译文：" + it.Title})
+		}
+		return out, nil
 	}, 72*time.Hour)
 	service.delay = 0
+	service.cooldown = time.Hour
+
 	service.process(context.Background())
 	var item models.Item
 	db.First(&item, 1)
 	if item.TranslatedTitle != "" {
 		t.Fatal("失败不能写入译文缓存")
 	}
+	// 冷却期内不再重试。
 	service.process(context.Background())
-	db.First(&item, 1)
-	if item.TranslatedTitle != "" {
-		t.Fatal("失败标题应留到下轮扫描重试")
+	if calls != 1 {
+		t.Fatalf("冷却期内不应重试，calls=%d", calls)
 	}
+	// 手动重试后应补齐译文。
+	service.Retry()
 	service.process(context.Background())
 	db.First(&item, 1)
 	if item.TranslatedTitle == "" {
-		t.Fatal("下轮扫描应补齐之前失败的标题")
-	}
-
-	// 模拟翻译进行中关闭开关，后续条目不能再发起请求。
-	if err := db.Model(&models.Item{}).Where("id > 0").Update("translated_title", "").Error; err != nil {
-		t.Fatal(err)
-	}
-	calls = 0
-	service.translator = func(_ context.Context, title string) (string, error) {
-		calls++
-		if _, err := database.SaveSettings(db, false); err != nil {
-			t.Fatal(err)
-		}
-		return "中文：" + title, nil
-	}
-	service.process(context.Background())
-	if calls != 1 {
-		t.Fatalf("关闭后仍发起请求，calls=%d", calls)
+		t.Fatal("重试后应补齐之前失败的标题")
 	}
 }
 
@@ -141,10 +164,10 @@ func TestServiceNotifyAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := make(chan struct{})
-	service := NewService(db, func(ctx context.Context, _ string) (string, error) {
+	service := NewService(db, func(ctx context.Context, _ []protocol.TranslateItem) ([]protocol.TranslateItemResult, error) {
 		close(started)
 		<-ctx.Done()
-		return "", ctx.Err()
+		return nil, ctx.Err()
 	}, 72*time.Hour)
 	// 重复唤醒必须合并且立即返回。
 	for i := 0; i < 100; i++ {

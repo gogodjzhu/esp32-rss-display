@@ -56,7 +56,7 @@ func dialProxy(t *testing.T, srv *httptest.Server) *websocket.Conn {
 	return dialProxyAs(t, srv, "test-proxy", testToken, 2)
 }
 
-func dialProxyAs(t *testing.T, srv *httptest.Server, id, token string, capacity int) *websocket.Conn {
+func dialProxyAs(t *testing.T, srv *httptest.Server, id, token string, capacity int, caps ...string) *websocket.Conn {
 	t.Helper()
 	header := http.Header{"Authorization": []string{"Bearer " + token}}
 	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/openapi/v1/proxy/ws", header)
@@ -64,7 +64,7 @@ func dialProxyAs(t *testing.T, srv *httptest.Server, id, token string, capacity 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	if err := c.WriteJSON(protocol.Message{Version: protocol.Version, Type: "hello", ProxyID: id, Capacity: capacity}); err != nil {
+	if err := c.WriteJSON(protocol.Message{Version: protocol.Version, Type: "hello", ProxyID: id, Capacity: capacity, Capabilities: caps}); err != nil {
 		t.Fatal(err)
 	}
 	c.SetReadDeadline(time.Now().Add(3 * time.Second))

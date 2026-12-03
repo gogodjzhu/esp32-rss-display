@@ -65,8 +65,8 @@ curl -s -X POST -H 'Content-Type: application/json' \
 curl -s http://localhost:8080/admin/config
 curl -s -X PUT -H 'Content-Type: application/json' \
      -d '{"translation_enabled":true}' http://localhost:8080/admin/config
-# 英文标题在 server 后台翻译并缓存（Google 优先、MyMemory 兜底，无需 Key）。
-# proxy 新条目入库后立即唤醒翻译，不阻塞采集结果确认。
+# 英文标题在 proxy 侧翻译并缓存（Google 优先、MyMemory 兜底，无需 Key）。
+# server 维护待译队列并下发 translate 任务，proxy 新条目入库后立即唤醒翻译。
 # 未完成或失败时显示原文；关闭后恢复原文。开关与译文随数据库保存。
 
 # 管理页面：浏览器打开 http://localhost:8080/admin/

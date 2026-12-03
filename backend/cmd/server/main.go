@@ -100,7 +100,8 @@ func runServer(ctx context.Context, cfg *config.Config) error {
 	interestDone := make(chan struct{})
 	go func() { defer close(interestDone); interestService.Run(workerCtx) }()
 	defer func() { stopWorker(); <-interestDone }()
-	translationService := translate.NewService(db, translate.NewClient().Translate, cfg.RSS.MaxAgeDuration())
+	// 翻译请求经采集代理执行：服务器只维护待译队列，不直接访问翻译接口。
+	translationService := translate.NewService(db, svc.Translate, cfg.RSS.MaxAgeDuration())
 	svc.SetAfterIngest(func() { translationService.Notify(); interestService.Notify() })
 	translationDone := make(chan struct{})
 	go func() {

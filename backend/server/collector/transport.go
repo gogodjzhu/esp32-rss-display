@@ -163,8 +163,18 @@ func (s *Service) serveWS(w http.ResponseWriter, r *http.Request) {
 	if err := conn.ReadJSON(&hello); err != nil || hello.Version != protocol.Version || hello.Type != "hello" || hello.ProxyID != id || hello.Capacity < 1 || hello.Capacity > 32 {
 		return
 	}
+	kinds := map[string]bool{}
+	for _, k := range hello.Capabilities {
+		if k != "" {
+			kinds[k] = true
+		}
+	}
 	s.mu.Lock()
 	s.nodes[id].capacity = hello.Capacity
+	// 未声明能力时保持 nil（按全部类型兼容）。
+	if len(kinds) > 0 {
+		s.nodes[id].kinds = kinds
+	}
 	s.nodes[id].lastSeen = time.Now()
 	s.mu.Unlock()
 	conn.SetReadDeadline(time.Now().Add(75 * time.Second))

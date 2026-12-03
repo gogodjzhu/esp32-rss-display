@@ -20,6 +20,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/esp32-rss-display/backend/internal/fetcher"
 	"github.com/esp32-rss-display/backend/internal/protocol"
 	"github.com/esp32-rss-display/backend/server/config"
 )
@@ -151,10 +152,11 @@ func runSession(ctx context.Context, wsURL, token, baseURL, proxyID string, conc
 	// 握手首发 hello，服务器以 welcome 应答。
 	holder.set(conn)
 	hello := protocol.Message{
-		Version:  protocol.Version,
-		Type:     "hello",
-		ProxyID:  proxyID,
-		Capacity: concurrency,
+		Version:      protocol.Version,
+		Type:         "hello",
+		ProxyID:      proxyID,
+		Capacity:     concurrency,
+		Capabilities: fetcher.Kinds(),
 	}
 	if err := holder.send(&hello); err != nil {
 		return fmt.Errorf("发送 hello 失败: %w", err)

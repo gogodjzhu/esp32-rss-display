@@ -40,19 +40,32 @@ type Service struct {
 	stopped        chan struct{}
 	taskTimeout    time.Duration
 	previewTimeout time.Duration
-	leaseIdle      time.Duration
-	afterIngest    func()
+	// translateTimeout 是单批翻译等待代理回报的上限，比采集任务短。
+	translateTimeout time.Duration
+	leaseIdle        time.Duration
+	afterIngest      func()
 }
 
 type node struct {
 	id       string
 	capacity int
+	// kinds 是代理声明的可执行任务类型；nil 表示尚未声明（按全部类型兼容）。
+	kinds    map[string]bool
 	lastSeen time.Time
 	session  *session
 }
 
+// supports 判断代理是否声明支持某任务类型；未声明能力时按支持处理，
+// 兼容测试与尚未升级的调用方。
+func (n *node) supports(kind string) bool {
+	if n.kinds == nil {
+		return true
+	}
+	return n.kinds[kind]
+}
+
 func New(db *gorm.DB, cfg *config.Config, imageDir string) (*Service, error) {
-	s := &Service{db: db, cfg: cfg, imageDir: imageDir, credentials: map[string][32]byte{}, nodes: map[string]*node{}, waiters: map[string]chan protocol.Result{}, wake: make(chan struct{}, 1), stopped: make(chan struct{}), taskTimeout: 5 * time.Minute, previewTimeout: 25 * time.Second, leaseIdle: 90 * time.Second}
+	s := &Service{db: db, cfg: cfg, imageDir: imageDir, credentials: map[string][32]byte{}, nodes: map[string]*node{}, waiters: map[string]chan protocol.Result{}, wake: make(chan struct{}, 1), stopped: make(chan struct{}), taskTimeout: 5 * time.Minute, previewTimeout: 25 * time.Second, translateTimeout: 30 * time.Second, leaseIdle: 90 * time.Second}
 	for _, p := range cfg.OpenAPI.Proxies {
 		if !identityPattern.MatchString(p.ID) {
 			return nil, fmt.Errorf("代理 id 非法")
@@ -214,7 +227,7 @@ func (s *Service) step() error {
 		return err
 	}
 	for _, job := range pending {
-		n, err := s.availableNode()
+		n, err := s.availableNode(job.Kind)
 		if err != nil {
 			return err
 		}
@@ -226,8 +239,9 @@ func (s *Service) step() error {
 			return err
 		}
 		task.Lease = newID()
+		// 任务自带的截止时间优先（预览、翻译等短任务），否则用统一采集上限。
 		deadline := now.Add(s.taskTimeout)
-		if job.Kind == "preview" && job.Deadline != nil {
+		if job.Deadline != nil {
 			deadline = *job.Deadline
 		}
 		task.Deadline = deadline
@@ -277,11 +291,14 @@ func (s *Service) createJob(kind string, feed models.Feed, images []protocol.Ima
 	return s.db.Create(&models.FetchJob{ID: id, Kind: kind, FeedID: feed.ID, FeedVersion: feed.Version, URL: feed.URL, State: "pending", Payload: string(payload)}).Error
 }
 
-func (s *Service) availableNode() (*node, error) {
+func (s *Service) availableNode(kind string) (*node, error) {
 	var best *node
 	bestRunning := 0
 	for _, n := range s.nodes {
 		if n.session == nil || time.Since(n.lastSeen) > s.leaseIdle {
+			continue
+		}
+		if !n.supports(kind) {
 			continue
 		}
 		var running int64
@@ -312,7 +329,7 @@ func (s *Service) Preview(ctx context.Context, rawURL string) (*protocol.Preview
 	s.mu.Lock()
 	online := false
 	for _, n := range s.nodes {
-		if n.session != nil && time.Since(n.lastSeen) < s.leaseIdle {
+		if n.session != nil && time.Since(n.lastSeen) < s.leaseIdle && n.supports(protocol.KindPreview) {
 			online = true
 			break
 		}
@@ -362,6 +379,77 @@ func (s *Service) Preview(ctx context.Context, rawURL string) (*protocol.Preview
 		}
 		s.mu.Unlock()
 		return nil, protocol.NewError(504, "代理校验超时，请稍后重试")
+	}
+}
+
+// Translate 把一个批次的标题交给在线代理翻译，返回逐条结果。
+// 与 Preview 一样是同步请求-结果：创建 translate 任务并等待代理回报，
+// 结果由 acceptResult 投递；超时则取消任务并返回 504，条目留待下轮重试。
+func (s *Service) Translate(ctx context.Context, items []protocol.TranslateItem) ([]protocol.TranslateItemResult, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if len(items) > protocol.MaxTranslateItems {
+		items = items[:protocol.MaxTranslateItems]
+	}
+	s.mu.Lock()
+	online := false
+	for _, n := range s.nodes {
+		if n.session != nil && time.Since(n.lastSeen) < s.leaseIdle && n.supports(protocol.KindTranslate) {
+			online = true
+			break
+		}
+	}
+	if !online {
+		s.mu.Unlock()
+		return nil, protocol.NewError(503, "没有在线代理，无法翻译")
+	}
+	if len(s.waiters) >= 64 {
+		s.mu.Unlock()
+		return nil, protocol.NewError(503, "翻译队列已满，请稍后重试")
+	}
+	id := newID()
+	deadline := time.Now().Add(s.translateTimeout)
+	task := protocol.Task{ID: id, Kind: protocol.KindTranslate, Deadline: deadline}
+	if err := task.SetPayload(protocol.TranslateRequest{Items: items}); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	payload, _ := json.Marshal(task)
+	job := models.FetchJob{ID: id, Kind: protocol.KindTranslate, State: "pending", Payload: string(payload), Deadline: &deadline}
+	if err := s.db.Create(&job).Error; err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	ch := make(chan protocol.Result, 1)
+	s.waiters[id] = ch
+	s.mu.Unlock()
+	s.Notify()
+	defer func() { s.mu.Lock(); delete(s.waiters, id); s.mu.Unlock() }()
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	select {
+	case result := <-ch:
+		if result.Error != "" {
+			return nil, protocol.NewError(422, "代理翻译失败: %s", result.Error)
+		}
+		var resp protocol.TranslateResponse
+		if err := result.PayloadInto(&resp); err != nil {
+			return nil, protocol.NewError(502, "代理未返回翻译结果")
+		}
+		return resp.Items, nil
+	case <-s.stopped:
+		return nil, protocol.NewError(503, "采集服务已停止")
+	case <-waitCtx.Done():
+		s.mu.Lock()
+		var current models.FetchJob
+		if s.db.First(&current, "id = ?", id).Error == nil && (current.State == "pending" || current.State == "running") {
+			now := time.Now()
+			s.db.Model(&current).Updates(map[string]any{"state": "cancelled", "completed_at": now})
+			s.cancelMessage(current)
+		}
+		s.mu.Unlock()
+		return nil, protocol.NewError(504, "翻译超时，请稍后重试")
 	}
 }
 

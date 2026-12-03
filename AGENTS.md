@@ -59,7 +59,7 @@ go mod tidy                                         # 同步依赖
 
 **后端版本：** `backend/Makefile` 使用 `git describe` 和 `git rev-parse` 自动生成版本与提交号，通过 `-ldflags` 注入 `internal/buildinfo`；管理页、`/admin/status.build` 和 `--version` 共用该信息。沿用仓库 `v*` 标签，CI 调用 `make version` 并传入 Docker 的 `VERSION`、`REVISION` 参数。详见 `backend/docs/versioning.md`。
 
-**运行模式：** 同一程序通过 `mode: server`（默认）或 `mode: proxy` 运行。server 完全不抓取 RSS、文章和条目原图，负责持久化调度、入库与独立清理；proxy 主动通过带 Bearer 认证的 WebSocket 接收任务，上传处理后的 JPEG 并幂等上报结果，不需要公网入口。配置样例为 `backend/config.yaml`、`backend/config.proxy.yaml`，代理身份及明文 `token` 配置在 `openapi.proxies`；详细部署与消息协议见 `backend/docs/proxy.md`，HTTP 定义见 `backend/openapi.yaml`。单数据库只运行一个 server，可连接多个 proxy。`internal/fetcher` 仅由 proxy 调用，禁止在 server 增加上游抓取回退。
+**运行模式：** 同一程序通过 `mode: server`（默认）或 `mode: proxy` 运行。server 完全不抓取 RSS、文章和条目原图，负责持久化调度、入库与独立清理；proxy 主动通过带 Bearer 认证的 WebSocket 接收任务，上传处理后的 JPEG 并幂等上报结果，不需要公网入口。配置样例为 `backend/config.yaml`、`backend/config.proxy.yaml`，代理身份及明文 `token` 配置在 `openapi.proxies`；详细部署与消息协议见 `backend/docs/proxy.md`，HTTP 定义见 `backend/openapi.yaml`。单数据库只运行一个 server，可连接多个 proxy。`internal/fetcher` 仅由 proxy 调用，禁止在 server 增加上游抓取回退。任务链路按类型解耦：协议信封（`protocol.Task/Result`）承载公共字段，类型专属请求/结果放入 `payload`；proxy 在 hello 中声明可执行的 `capabilities`，server 按能力分配任务。新增任务类型只需在 `protocol` 定义 payload、在 proxy 侧 `fetcher.Register` 一个执行器、在 server 侧 `collector.kindHandlers` 注册一个处理器。
 
 **API 接口：**
 - `GET /v1/device/{device_id}/next?size=N` — 获取设备的下一条 RSS 内容（返回稳定 `item_id`，并按 `size` 附带轮换的实时行情 `stocks`，缺省 3 条）
@@ -76,7 +76,7 @@ go mod tidy                                         # 同步依赖
 - `GET /admin/config` / `PUT /admin/config` — 管理页运行期配置，支持 `translation_enabled`、`interest_preferences` 和 `interest_threshold`；PUT 仅更新提交字段。
 - `GET /admin/interest/status` / `POST /admin/interest/retry` / `POST /admin/interest/rescore` — 兴趣评分状态、恢复重试和显式重评。
 
-**标题翻译：** `app_settings.translation_enabled` 默认关闭，管理页保存立即生效。server 后台分批翻译保留期内的英文标题（Google 公开接口优先、MyMemory 兜底，无需 Key），proxy 新条目提交后由 collector 通知翻译服务，翻译不阻塞采集确认；结果缓存到 `items.translated_title`。`next` 在开启且存在译文时返回译文，否则返回原标题；关闭后不再发起新翻译。
+**标题翻译：** `app_settings.translation_enabled` 默认关闭，管理页保存立即生效。翻译在**代理侧**执行：server 只维护待译队列（保留期内、需要翻译的标题），按批打包成 `translate` 任务交给在线代理，由能出网的代理调用翻译接口（Google 公开接口优先、MyMemory 兜底，无需 Key）；结果回写 `items.translated_title`，失败进入冷却并按批重试。proxy 新条目提交后由 collector 通知翻译服务，翻译不阻塞采集确认。`next` 在开启且存在译文时返回译文，否则返回原标题；关闭后不再发起新翻译。任务类型与扩展示例见 `backend/docs/proxy.md`。
 
 **兴趣过滤：** server 使用 OpenRouter 原生 Decisions API 调用 Jev（默认 `~typesafe/jev-latest`），密钥直接从 `interest.api_key` 配置读取，不进入管理页响应。订阅源 `interest_filter_enabled` 默认关闭；开启后基于原标题和全局偏好异步保存 0～5 小数分数、实际模型及任务状态。`next` 的新条目、轮播与历史兜底均只放行当前策略有效且达到阈值的条目，待评分、失败和旧策略结果不放行。改阈值不重评，改偏好或显式重评立即失效旧结果。无可推送内容返回 HTTP 204，固件保留画面、30 秒重试，不累计故障。详见 `backend/docs/interest.md`；启用前须先升级支持 204 的固件。
 

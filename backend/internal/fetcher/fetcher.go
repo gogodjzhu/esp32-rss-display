@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -54,21 +55,64 @@ var (
 	imageUserAgent = "Mozilla/5.0 (compatible; RSS-Bot/1.0; esp32-rss-display)"
 )
 
-// Fetch 执行一次采集任务，返回待上报结果与本地 JPEG 数据。
+// Executor 执行一种任务类型，返回待上报结果与本地 JPEG 数据。
 // 结果中的 Item.Asset / Images[].Asset 为本地内容哈希（sha256 全 hex），
 // 对应的 JPEG 字节放在返回的 map 中（键即哈希）；代理负责持久化、
-// 上传并把哈希替换为远端资产标识。抓取失败不返回 error，而是填入
-// Result.Error；只有任务本身非法（如空 ID）才返回 error。
+// 上传并把哈希替换为远端资产标识。
+type Executor func(ctx context.Context, task *protocol.Task) (*protocol.Result, map[string][]byte, error)
+
+// executors 是任务类型到执行器的注册表。新增任务类型只需在本包注册一个
+// Executor，并在 protocol 中定义其请求/结果负载，无需改动调度与上报链路。
+var executors = map[string]Executor{}
+
+func init() {
+	Register(protocol.KindFetch, fetchExecutor)
+	Register(protocol.KindPreview, previewExecutor)
+	Register(protocol.KindBackfill, backfillExecutor)
+	Register(protocol.KindTranslate, translateExecutor)
+}
+
+// Register 注册一种任务类型的执行器。重复注册属于编程错误，直接 panic。
+func Register(kind string, exec Executor) {
+	if kind == "" || exec == nil {
+		panic("fetcher: 任务类型与执行器不能为空")
+	}
+	if _, dup := executors[kind]; dup {
+		panic("fetcher: 重复注册任务类型: " + kind)
+	}
+	executors[kind] = exec
+}
+
+// Supported 判断本代理是否支持某任务类型。
+func Supported(kind string) bool {
+	_, ok := executors[kind]
+	return ok
+}
+
+// Kinds 返回全部已注册的任务类型（字典序），供代理在 hello 中声明能力。
+func Kinds() []string {
+	out := make([]string, 0, len(executors))
+	for kind := range executors {
+		out = append(out, kind)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Fetch 执行一次任务，返回待上报结果与本地 JPEG 数据。
+// 抓取失败不返回 error，而是填入 Result.Error；只有任务本身非法
+// （如空 ID、未知类型）才返回 error。任务执行上下文由全局上下文与
+// 服务器固定 Deadline 共同约束，与 WebSocket 连接生命周期无关，
+// 断线不会丢在途结果。
 func Fetch(ctx context.Context, task *protocol.Task) (*protocol.Result, map[string][]byte, error) {
 	if task == nil || task.ID == "" {
 		return nil, nil, errors.New("任务缺少 ID")
 	}
+	exec := executors[task.Kind]
+	if exec == nil {
+		return nil, nil, fmt.Errorf("不支持的任务类型: %s", task.Kind)
+	}
 
-	images := map[string][]byte{}
-	result := &protocol.Result{TaskID: task.ID, Lease: task.Lease}
-
-	// 任务执行上下文由全局上下文与服务器固定 Deadline 共同约束，
-	// 与 WebSocket 连接生命周期无关，断线不会丢在途结果。
 	// 采集在硬截止前预留上报窗口结束，否则慢源卡到截止才返回，
 	// 结果会被服务器拒绝。
 	execCtx := ctx
@@ -78,14 +122,31 @@ func Fetch(ctx context.Context, task *protocol.Task) (*protocol.Result, map[stri
 		defer cancel()
 	}
 
-	switch task.Kind {
-	case "preview":
-		runPreview(execCtx, task, result)
-	case "backfill":
-		runBackfill(execCtx, task, result, images)
-	default:
-		runFeed(execCtx, task, result, images)
+	result, images, err := exec(execCtx, task)
+	if result != nil {
+		result.TaskID = task.ID
+		result.Lease = task.Lease
 	}
+	return result, images, err
+}
+
+func fetchExecutor(ctx context.Context, task *protocol.Task) (*protocol.Result, map[string][]byte, error) {
+	images := map[string][]byte{}
+	result := &protocol.Result{}
+	runFeed(ctx, task, result, images)
+	return result, images, nil
+}
+
+func previewExecutor(ctx context.Context, task *protocol.Task) (*protocol.Result, map[string][]byte, error) {
+	result := &protocol.Result{}
+	runPreview(ctx, task, result)
+	return result, nil, nil
+}
+
+func backfillExecutor(ctx context.Context, task *protocol.Task) (*protocol.Result, map[string][]byte, error) {
+	images := map[string][]byte{}
+	result := &protocol.Result{}
+	runBackfill(ctx, task, result, images)
 	return result, images, nil
 }
 

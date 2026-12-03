@@ -334,6 +334,10 @@ func (c *Cache) snapshotResultLocked(rec *Record) *protocol.Result {
 		cp.Images = make([]protocol.ImageResult, len(rec.Result.Images))
 		copy(cp.Images, rec.Result.Images)
 	}
+	if len(rec.Result.Payload) > 0 {
+		cp.Payload = make([]byte, len(rec.Result.Payload))
+		copy(cp.Payload, rec.Result.Payload)
+	}
 	return &cp
 }
 

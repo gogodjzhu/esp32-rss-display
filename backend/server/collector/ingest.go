@@ -95,114 +95,23 @@ func (s *Service) acceptResult(proxyID string, result protocol.Result) protocol.
 		if err := s.checkJob(tx, job, proxyID, result.Lease); err != nil {
 			return err
 		}
-		if err := validateResult(job, result); err != nil {
+		handler, ok := kindHandlerFor(job.Kind)
+		if !ok {
+			return badResult()
+		}
+		if result.Error != "" {
+			if !isErrorOnlyResult(result) {
+				return badResult()
+			}
+		} else if err := handler.validate(s, job, result); err != nil {
 			return err
 		}
 		now := time.Now()
-		if job.FeedID != 0 {
-			if job.Kind == "fetch" {
-				if result.Error == "" {
-					for _, item := range result.Items {
-						// 锚点不参与条目标识，去重和保存统一使用清洗后的 URL。
-						item.URL, _, _ = strings.Cut(item.URL, "#")
-						published := item.PublishedAt
-						if published != nil && published.After(now) {
-							t := now
-							published = &t
-						}
-						if published != nil && published.Before(now.Add(-s.cfg.RSS.MaxAgeDuration())) {
-							continue
-						}
-						var existing models.Item
-						urlSum := sha256.Sum256([]byte(item.URL))
-						err := tx.Where("feed_id = ? AND url_hash = ?", job.FeedID, hex.EncodeToString(urlSum[:])).First(&existing).Error
-						if err == nil {
-							continue
-						}
-						if !errors.Is(err, gorm.ErrRecordNotFound) {
-							return err
-						}
-						date := now
-						if published != nil {
-							date = *published
-						}
-						path, err := s.promoteAsset(job, item.Asset, date)
-						if err != nil {
-							return err
-						}
-						row := models.Item{FeedID: job.FeedID, Title: item.Title, URL: item.URL, PublishedAt: published, ImagePath: path}
-						res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
-						if res.Error != nil {
-							return res.Error
-						}
-						inserted += res.RowsAffected
-					}
-				}
-				var feed models.Feed
-				if err := tx.First(&feed, job.FeedID).Error; err != nil {
-					return err
-				}
-				next := now.Add(s.interval() + time.Duration(now.UnixNano()%int64(30*time.Second)))
-				updates := map[string]any{"last_proxy_id": proxyID, "image_failures": result.ImageFailures}
-				if result.Error != "" {
-					failures := min(feed.FetchFailures+1, 10)
-					backoff := min(time.Duration(1<<min(failures-1, 6))*30*time.Second, s.interval())
-					next = now.Add(backoff)
-					updates["last_error"] = result.Error
-					updates["last_error_at"] = now
-					updates["fetch_failures"] = failures
-				} else {
-					updates["last_success_at"] = now
-					updates["last_error"] = ""
-					updates["fetch_failures"] = 0
-					// 304 可省略条件头；完整响应缺少头则清除旧值。
-					if !result.NotModified || result.ETag != "" {
-						updates["etag"] = result.ETag
-					}
-					if !result.NotModified || result.LastModified != "" {
-						updates["last_modified"] = result.LastModified
-					}
-				}
-				updates["next_fetch_at"] = next
-				if err := tx.Model(&models.Feed{}).Where("id = ? AND version = ? AND enabled = ?", job.FeedID, job.FeedVersion, true).Updates(updates).Error; err != nil {
-					return err
-				}
-			} else if job.Kind == "backfill" && result.Error == "" {
-				var task protocol.Task
-				if err := json.Unmarshal([]byte(job.Payload), &task); err != nil {
-					return err
-				}
-				allowed := map[uint]string{}
-				for _, i := range task.Backfill {
-					allowed[i.ItemID] = i.URL
-				}
-				for _, i := range result.Images {
-					remote, ok := allowed[i.ItemID]
-					if !ok {
-						return protocol.NewError(409, "图片不属于该任务")
-					}
-					var item models.Item
-					err := tx.Where("id = ? AND feed_id = ? AND image_path = ?", i.ItemID, job.FeedID, remote).First(&item).Error
-					if errors.Is(err, gorm.ErrRecordNotFound) {
-						continue
-					}
-					if err != nil {
-						return err
-					}
-					date := item.CreatedAt
-					if item.PublishedAt != nil {
-						date = *item.PublishedAt
-					}
-					path, err := s.promoteAsset(job, i.Asset, date)
-					if err != nil {
-						return err
-					}
-					if err := tx.Model(&item).Update("image_path", path).Error; err != nil {
-						return err
-					}
-				}
-			}
+		applied, err := handler.apply(s, tx, job, proxyID, now, result)
+		if err != nil {
+			return err
 		}
+		inserted += applied
 		state := "succeeded"
 		if result.Error != "" {
 			state = "failed"
@@ -237,49 +146,6 @@ func (s *Service) acceptResult(proxyID string, result protocol.Result) protocol.
 		}
 	}
 	return ack
-}
-
-func validateResult(job models.FetchJob, r protocol.Result) error {
-	bad := func() error { return protocol.NewError(409, "结果内容与任务不符或包含非法字段") }
-	if r.Error != "" {
-		if len(r.Items) != 0 || len(r.Images) != 0 || r.Preview != nil || r.NotModified {
-			return bad()
-		}
-		return nil
-	}
-	switch job.Kind {
-	case "preview":
-		p := r.Preview
-		if p == nil || p.URL != job.URL || len(p.Items) > 10 || len(p.Title) > 4096 || len(p.Description) > 8192 || p.ItemCount < 0 || len(r.Items) > 0 || len(r.Images) > 0 || r.NotModified {
-			return bad()
-		}
-		for _, i := range p.Items {
-			if len(i.Title) > 4096 || len(i.URL) > 8192 {
-				return bad()
-			}
-		}
-	case "fetch":
-		if r.Preview != nil || len(r.Images) > 0 || (r.NotModified && len(r.Items) > 0) {
-			return bad()
-		}
-		for _, i := range r.Items {
-			if !validURL(i.URL) || len(i.Title) > 8192 || !validAsset(i.Asset) {
-				return bad()
-			}
-		}
-	case "backfill":
-		if r.Preview != nil || len(r.Items) > 0 || r.NotModified {
-			return bad()
-		}
-		for _, i := range r.Images {
-			if i.ItemID == 0 || i.Asset == "" || !validAsset(i.Asset) {
-				return bad()
-			}
-		}
-	default:
-		return bad()
-	}
-	return nil
 }
 
 func validAsset(asset string) bool {

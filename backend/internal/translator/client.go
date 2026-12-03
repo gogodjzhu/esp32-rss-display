@@ -1,4 +1,6 @@
-package translate
+// Package translator 提供无需密钥的英文标题翻译客户端，被服务器与代理共用。
+// 主接口不可用时尝试备用接口；是否值得翻译由 NeedsTranslation 判定。
+package translator
 
 import (
 	"context"

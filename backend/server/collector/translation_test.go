@@ -21,17 +21,21 @@ func TestProxyIngestNotifiesTranslationAfterCommit(t *testing.T) {
 	s, srv, db := testService(t, 0)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
-	translation := translate.NewService(db, func(ctx context.Context, title string) (string, error) {
+	translation := translate.NewService(db, func(ctx context.Context, items []protocol.TranslateItem) ([]protocol.TranslateItemResult, error) {
 		select {
 		case started <- struct{}{}:
 		default:
 		}
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		case <-release:
-			return "代理新闻译文", nil
 		}
+		out := make([]protocol.TranslateItemResult, 0, len(items))
+		for _, it := range items {
+			out = append(out, protocol.TranslateItemResult{ItemID: it.ItemID, Text: "代理新闻译文"})
+		}
+		return out, nil
 	}, 72*time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
