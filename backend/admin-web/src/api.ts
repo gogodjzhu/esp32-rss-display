@@ -8,6 +8,7 @@ import type {
   FeedStatus,
   InterestStatus,
   RefreshResult,
+  TranslationStatus,
 } from './types';
 
 /** 带 HTTP 状态码的接口错误，便于页面区分 503（无代理）与 504（超时）。 */
@@ -88,6 +89,13 @@ export const api = {
   /** 重评所有开启过滤源的保留期内条目；无请求体。 */
   interestRescore: () =>
     request<InterestStatus>('/admin/interest/rescore', { method: 'POST' }),
+
+  /** 标题翻译服务状态：开关、运行/冷却以及保留期内条目的翻译计数。 */
+  translationStatus: () => request<TranslationStatus>('/admin/translation/status'),
+
+  /** 手动触发失败条目重试；无请求体。 */
+  translationRetry: () =>
+    request<TranslationStatus>('/admin/translation/retry', { method: 'POST' }),
 
   createFeed: (input: FeedInput) => jsonRequest<FeedStatus>('/v1/feeds', 'POST', input),
 

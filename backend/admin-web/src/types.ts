@@ -171,3 +171,22 @@ export interface InterestStatus {
   succeeded: number;
   failed: number;
 }
+
+/**
+ * /admin/translation/status 以及 retry 成功后返回的标题翻译服务状态。
+ * 计数仅针对保留期内条目，pending/processing/failed 互斥；
+ * succeeded 只统计真实译文，skipped 表示无需翻译且已缓存原文。
+ */
+export interface TranslationStatus {
+  enabled: boolean;
+  running: boolean;
+  cooling_down: boolean;
+  pending: number;
+  processing: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  last_success_at: string | null;
+  last_error: string;
+  next_retry_at: string | null;
+}

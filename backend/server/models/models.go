@@ -53,7 +53,11 @@ type Item struct {
 	FeedID          uint   `gorm:"column:feed_id;index" json:"feed_id"`
 	Title           string `gorm:"column:title" json:"title"`
 	TranslatedTitle string `gorm:"column:translated_title;type:text" json:"translated_title"`
-	URL             string `gorm:"column:url" json:"url"`
+	// 单条翻译失败独立冷却，重启后仍保留重试时间与错误。
+	TranslationRetryAt     *time.Time `gorm:"index" json:"-"`
+	TranslationCompletedAt *time.Time `json:"-"`
+	TranslationError       string     `gorm:"type:text" json:"-"`
+	URL                    string     `gorm:"column:url" json:"url"`
 	// URLHash 避免 MySQL 长 URL 索引长度限制，仍按完整原始 URL 精确去重。
 	URLHash     string     `gorm:"column:url_hash;size:64" json:"-"`
 	ImagePath   string     `gorm:"column:image_path" json:"image_path"`

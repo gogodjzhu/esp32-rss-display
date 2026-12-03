@@ -49,8 +49,8 @@ func TestAdminConfigRoundTrip(t *testing.T) {
 		}
 		read(strings.Contains(body, "true"))
 	}
-	if notifications != 1 {
-		t.Fatalf("开启时应唤醒一次，实际 %d", notifications)
+	if notifications != 2 {
+		t.Fatalf("开启和关闭都应通知翻译服务，实际 %d", notifications)
 	}
 }
 

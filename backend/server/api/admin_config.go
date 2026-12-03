@@ -68,7 +68,7 @@ func PutAdminConfig(notify func()) http.HandlerFunc {
 			}
 			return
 		}
-		if patch.TranslationEnabled != nil && cfg.TranslationEnabled && notify != nil {
+		if patch.TranslationEnabled != nil && notify != nil {
 			notify()
 		}
 		if patch.InterestPreferences != nil {

@@ -141,9 +141,5 @@ func validate(text string) (string, error) {
 	if text == "" || !utf8.ValidString(text) || utf8.RuneCountInString(text) > 4096 {
 		return "", errors.New("译文为空或过长")
 	}
-	// 配额提示等英文文本不能当作中文译文写入数据库。
-	if !strings.ContainsFunc(text, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
-		return "", errors.New("翻译接口未返回中文")
-	}
 	return text, nil
 }

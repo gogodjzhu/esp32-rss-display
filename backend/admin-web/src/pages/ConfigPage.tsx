@@ -27,7 +27,7 @@ import {
 } from '@ant-design/icons';
 import { api } from '../api';
 import { formatTime, fromNow } from '../format';
-import type { AdminConfig, InterestStatus } from '../types';
+import type { AdminConfig, InterestStatus, TranslationStatus } from '../types';
 
 const { Text } = Typography;
 
@@ -36,6 +36,16 @@ function ServiceState({ status }: { status: InterestStatus }) {
   if (!status.configured) return <Tag color="default"><Badge status="default" text="未配置密钥" /></Tag>;
   if (status.paused) return <Tag color="warning"><Badge status="warning" text="评分已暂停" /></Tag>;
   if (status.processing > 0) return <Tag color="processing"><Badge status="processing" text="正在评分" /></Tag>;
+  return <Tag color="success" icon={<CheckCircleOutlined />}>服务就绪</Tag>;
+}
+
+/** 标题翻译状态标签；按开关、运行、冷却和待处理队列依次判断。 */
+function TranslationState({ status }: { status: TranslationStatus }) {
+  if (!status.enabled) return <Tag color="default"><Badge status="default" text="已关闭" /></Tag>;
+  if (status.cooling_down) return <Tag color="warning"><Badge status="warning" text="冷却中" /></Tag>;
+  if (status.running || status.processing > 0) return <Tag color="processing"><Badge status="processing" text="正在翻译" /></Tag>;
+  if (status.pending > 0) return <Tag color="processing"><Badge status="processing" text="等待翻译" /></Tag>;
+  if (status.failed > 0) return <Tag color="warning"><Badge status="warning" text="等待重试" /></Tag>;
   return <Tag color="success" icon={<CheckCircleOutlined />}>服务就绪</Tag>;
 }
 
@@ -57,6 +67,12 @@ export function ConfigPage() {
   const [statusRetry, setStatusRetry] = useState(0);
   const [retrying, setRetrying] = useState(false);
   const [rescoring, setRescoring] = useState(false);
+
+  // 翻译状态与兴趣状态完全独立，各自维护错误与刷新节奏。
+  const [translationStatus, setTranslationStatus] = useState<TranslationStatus | null>(null);
+  const [translationStatusError, setTranslationStatusError] = useState('');
+  const [translationStatusRetry, setTranslationStatusRetry] = useState(0);
+  const [translationRetrying, setTranslationRetrying] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -87,16 +103,44 @@ export function ConfigPage() {
     return () => { active = false; window.clearInterval(timer); };
   }, [statusRetry]);
 
+  // 翻译状态每 15 秒自动刷新；手动刷新与开关保存后通过递增 retry 立即重取。
+  useEffect(() => {
+    let active = true;
+    setTranslationStatusError('');
+    const refresh = () => api.translationStatus().then(
+      (value) => { if (active) { setTranslationStatus(value); setTranslationStatusError(''); } },
+      (err: Error) => { if (active) setTranslationStatusError(err.message); },
+    );
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 15000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [translationStatusRetry]);
+
   async function toggleTranslation(checked: boolean) {
     setSavingTranslation(true);
     try {
       // 只提交翻译字段，不覆盖兴趣偏好与阈值。
       setConfig(await api.updateConfig({ translation_enabled: checked }));
+      // 保存后立即重取状态，让开关与队列计数保持一致。
+      setTranslationStatusRetry((value) => value + 1);
       message.success('配置已保存');
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingTranslation(false);
+    }
+  }
+
+  async function retryTranslationFailed() {
+    setTranslationRetrying(true);
+    try {
+      setTranslationStatus(await api.translationRetry());
+      setTranslationStatusError('');
+      message.success('已触发翻译失败重试');
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTranslationRetrying(false);
     }
   }
 
@@ -157,6 +201,12 @@ export function ConfigPage() {
 
   const reloadConfig = () => setRetry(retry + 1);
   const reloadStatus = () => setStatusRetry(statusRetry + 1);
+  const reloadTranslationStatus = () => setTranslationStatusRetry((value) => value + 1);
+  // 仅在翻译开启且存在失败条目或错误时允许手动重试，避免空转。
+  const translationRetryDisabled = !translationStatus
+    || !translationStatus.enabled
+    || translationRetrying
+    || (translationStatus.failed === 0 && !translationStatus.last_error);
   const hasUnsavedChanges = Boolean(config && (
     preferences.trim() !== config.interest_preferences || threshold !== config.interest_threshold
   ));
@@ -171,27 +221,146 @@ export function ConfigPage() {
 
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
-      <Card size="small" title="标题翻译" loading={!config && !configError}>
-        {configError ? (
-          <Alert
-            type="error"
-            message={configError}
-            action={<Button size="small" onClick={reloadConfig}>重试</Button>}
-          />
-        ) : (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
-            <div>
-              <Text strong>翻译开关</Text>
-              <div><Text type="secondary">使用公开翻译服务将英文标题译成中文，切换即保存。</Text></div>
-            </div>
-            <Switch
-              checked={config?.translation_enabled ?? false}
-              loading={savingTranslation}
-              onChange={(checked) => void toggleTranslation(checked)}
-              aria-label="标题翻译开关"
-            />
-          </div>
+      <Card
+        title={(
+          <Space size={8} wrap>
+            <span>标题翻译</span>
+            {translationStatus && <TranslationState status={translationStatus} />}
+          </Space>
         )}
+        extra={(
+          <Tooltip title="刷新翻译服务状态">
+            <Button
+              type="text"
+              size="small"
+              icon={<ReloadOutlined />}
+              onClick={reloadTranslationStatus}
+              aria-label="刷新翻译状态"
+            />
+          </Tooltip>
+        )}
+      >
+        <Row gutter={[28, 16]}>
+          <Col xs={24} lg={14}>
+            {configError ? (
+              <Alert
+                type="error"
+                message={configError}
+                action={<Button size="small" onClick={reloadConfig}>重试</Button>}
+              />
+            ) : !config ? <Skeleton active paragraph={{ rows: 2 }} /> : (
+              <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
+                  <div>
+                    <Text strong>翻译英文标题</Text>
+                    <div><Text type="secondary">开启后自动翻译，设备优先展示中文标题。</Text></div>
+                  </div>
+                  <Switch
+                    checked={config.translation_enabled}
+                    loading={savingTranslation}
+                    onChange={(checked) => void toggleTranslation(checked)}
+                    aria-label="标题翻译开关"
+                  />
+                </div>
+                <Descriptions
+                  size="small"
+                  column={1}
+                  colon={false}
+                  labelStyle={{ width: 80, color: token.colorTextSecondary }}
+                  items={[
+                    { key: 'save', label: '生效方式', children: '切换即保存，关闭后显示原标题' },
+                    { key: 'retry', label: '失败处理', children: '冷却后自动重试，不影响其他标题' },
+                  ]}
+                />
+              </Space>
+            )}
+          </Col>
+
+          <Col xs={24} lg={10}>
+            <div style={{ ...panelStyle, padding: 16 }}>
+              <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                <Space size={8} wrap>
+                  <SettingOutlined style={{ color: token.colorTextSecondary }} />
+                  <Text strong>翻译服务</Text>
+                  <Text type="secondary" style={{ fontSize: 12 }}>每 15 秒刷新</Text>
+                </Space>
+
+                {translationStatusError && (
+                  <Alert
+                    type="error"
+                    showIcon
+                    message={translationStatusError}
+                    action={<Button size="small" onClick={reloadTranslationStatus}>重试</Button>}
+                  />
+                )}
+
+                {!translationStatus && !translationStatusError ? <Skeleton active paragraph={{ rows: 3 }} /> : translationStatus && (
+                  <>
+                    <Space size={[4, 4]} wrap>
+                      <Tag>待翻译 <strong>{translationStatus.pending}</strong></Tag>
+                      <Tag color={translationStatus.processing > 0 ? 'processing' : undefined}>翻译中 <strong>{translationStatus.processing}</strong></Tag>
+                      <Tag color={translationStatus.succeeded > 0 ? 'success' : undefined}>已翻译 <strong>{translationStatus.succeeded}</strong></Tag>
+                      <Tag>无需翻译 <strong>{translationStatus.skipped}</strong></Tag>
+                      <Tag color={translationStatus.failed > 0 ? 'error' : undefined}>失败 <strong>{translationStatus.failed}</strong></Tag>
+                    </Space>
+                    <Descriptions
+                      size="small"
+                      column={1}
+                      colon={false}
+                      labelStyle={{ width: 80, color: token.colorTextSecondary }}
+                      contentStyle={{ minWidth: 0 }}
+                      items={[
+                        {
+                          key: 'success',
+                          label: '最近成功',
+                          children: translationStatus.last_success_at ? (
+                            <Tooltip title={formatTime(translationStatus.last_success_at)}>
+                              <time dateTime={translationStatus.last_success_at}>{fromNow(translationStatus.last_success_at)}</time>
+                            </Tooltip>
+                          ) : <Text type="secondary">尚无成功记录</Text>,
+                        },
+                        {
+                          key: 'retry',
+                          label: '下次重试',
+                          children: translationStatus.next_retry_at ? (
+                            <Tooltip title={formatTime(translationStatus.next_retry_at)}>
+                              <time dateTime={translationStatus.next_retry_at}>{fromNow(translationStatus.next_retry_at)}</time>
+                            </Tooltip>
+                          ) : <Text type="secondary">暂无计划</Text>,
+                        },
+                      ]}
+                    />
+                    {translationStatus.last_error ? (
+                      <Alert
+                        type={translationStatus.enabled ? 'warning' : 'info'}
+                        showIcon
+                        message={translationStatus.last_error}
+                        style={{ overflowWrap: 'anywhere', padding: '6px 10px' }}
+                      />
+                    ) : (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        <CheckCircleOutlined style={{ color: token.colorSuccess, marginRight: 6 }} />
+                        当前无翻译错误
+                      </Text>
+                    )}
+                    <Space size={8} wrap>
+                      <Button
+                        size="small"
+                        icon={<ReloadOutlined />}
+                        loading={translationRetrying}
+                        disabled={translationRetryDisabled}
+                        onClick={() => void retryTranslationFailed()}
+                      >
+                        重试失败
+                      </Button>
+                      <Text type="secondary" style={{ fontSize: 12 }}>仅重试失败条目</Text>
+                    </Space>
+                  </>
+                )}
+              </Space>
+            </div>
+          </Col>
+        </Row>
       </Card>
 
       <Card

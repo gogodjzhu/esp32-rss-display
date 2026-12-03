@@ -20,7 +20,6 @@ func TestClientTranslate(t *testing.T) {
 		{"fallback_http", ``, 429, true, false},
 		{"fallback_malformed", `{"error":"bad"}`, 200, true, false},
 		{"fallback_empty", `[[]]`, 200, true, false},
-		{"fallback_nonchinese", `[[["QUOTA EXCEEDED"]]]`, 200, true, false},
 		{"both_fail", ``, 503, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -58,6 +57,39 @@ func TestClientTranslate(t *testing.T) {
 			}
 			if (fallbackCalls.Load() > 0) != tc.wantFallback {
 				t.Fatalf("fallback calls = %d", fallbackCalls.Load())
+			}
+		})
+	}
+}
+
+// 接口成功返回原文或其他非中文文本时直接接受，不按返回语言判定失败。
+func TestClientAcceptsSuccessfulNonChineseText(t *testing.T) {
+	for _, useFallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", useFallback), func(t *testing.T) {
+			var fallbackCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("q") != "Laravel Go" {
+					t.Errorf("原标题不符: %q", r.URL.Query().Get("q"))
+				}
+				if r.URL.Path == "/google" {
+					if useFallback {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					fmt.Fprint(w, `[[["Laravel Go"]]]`)
+					return
+				}
+				fallbackCalls.Add(1)
+				fmt.Fprint(w, `{"responseStatus":200,"responseData":{"translatedText":"Laravel Go"}}`)
+			}))
+			defer srv.Close()
+			c := &Client{http: srv.Client(), googleURL: srv.URL + "/google", memoryURL: srv.URL + "/memory"}
+			got, err := c.Translate(context.Background(), "Laravel Go")
+			if err != nil || got != "Laravel Go" {
+				t.Fatalf("成功返回原文不应判为失败: got=%q err=%v", got, err)
+			}
+			if (fallbackCalls.Load() > 0) != useFallback {
+				t.Fatalf("主接口成功时不应请求备用接口: calls=%d", fallbackCalls.Load())
 			}
 		})
 	}

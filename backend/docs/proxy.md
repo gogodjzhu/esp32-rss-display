@@ -93,7 +93,7 @@ proxy 不需要开放监听端口，只需能向 server 建立出站 HTTPS/WSS �
 
 消息结构的权威定义为 `internal/protocol/protocol.go`。每条消息包含 `version: 2` 和 `type`。代理与服务器的协议版本必须一致，不一致会在握手阶段被拒绝，因此升级 server 时必须同步升级所有 proxy。
 
-客户端首先发送 `hello`，除身份与并发外还声明自己可执行的 `capabilities`（任务类型列表）；server 只会把某类型任务分配给声明支持该类型的代理：
+客户端首先发送 `hello`，除身份与并发外还声明自己可执行的 `capabilities`（任务类型列表）；server 只会把某类型任务分配给声明支持该类型的代理。当前正式 proxy 自动注册并声明全部四种类型，不提供按节点裁剪能力的配置；server 与所有 proxy 应使用相同版本，同类任务共享各节点的并发容量：
 
 ```json
 {"version":2,"type":"hello","proxy_id":"proxy-01","capacity":4,"capabilities":["backfill","fetch","preview","translate"]}
@@ -152,6 +152,16 @@ WebSocket 使任务和结果即时传递，源站更新仍按 RSS 轮询周期�
 4. 非订阅源任务创建 `FetchJob` 时把 `FeedID` 置 0，其余调度、租约与清理逻辑自动复用。
 
 以 translate 为例：server 的 `translate` 服务把一批标题打包为 `TranslateRequest`（最多 `protocol.MaxTranslateItems` 条），交给 `collector.Translate` 创建 `translate` 任务并同步等待；proxy 的 `fetcher.translateExecutor` 逐条调用翻译接口并返回 `TranslateResponse`（单条失败只标记该条，不影响同批）；server 的 `collector.kindHandlers["translate"]` 校验结果，成功译文由翻译服务回写 `items.translated_title`。
+
+## 翻译队列与状态
+
+翻译开关在配置页即时保存。关闭时 server 取消在途翻译任务，并在每批派发前重新检查开关；已有译文保留，设备和管理页按开关选择原标题或译文。
+
+单条失败、空译文或批次中缺失的条目均在 `items.translation_error` 与 `translation_retry_at` 中记录错误和两分钟冷却时间，重启后仍然生效。成功条目立即保存，冷却中的条目让出扫描位置，后续标题可以继续翻译。无在线代理、整批调用失败或数据库失败则触发服务级两分钟冷却；后台每分钟扫描一次，因此实际自动重试可能稍晚于冷却结束时间。
+
+- `GET /admin/translation/status` 返回 `enabled`、`running`、`cooling_down`、`pending`、`processing`、`succeeded`、`skipped`、`failed`、`last_success_at`、`last_error`、`next_retry_at`。计数仅覆盖保留期内的非空标题；待翻译、处理中与失败计数互斥，`succeeded` 仅统计实际译文，`skipped` 是无需翻译且已缓存原文的条目。
+- `POST /admin/translation/retry` 无请求体，清除条目和服务级冷却并唤醒队列，返回相同状态结构。错误保留到条目成功；翻译关闭时返回 409。
+- 配置页每 15 秒刷新状态，并提供手动刷新与重试失败操作。
 
 ## 验证
 
